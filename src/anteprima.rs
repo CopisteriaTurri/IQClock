@@ -106,6 +106,8 @@ enum Contenuto {
 /// così chi le riceve scarta i risultati di una richiesta ormai superata.
 pub type Chiave = (Option<Impaginazione>, Lavorazione);
 
+pub type EsitoPagine = Result<Vec<Pagina>, String>;
+
 pub struct Anteprime {
     richieste: Sender<Lavoro>,
 }
@@ -115,7 +117,7 @@ impl Anteprime {
     /// richiesta e le pagine; `consegna_dettaglio` i dettagli dello zoom.
     /// Restituisce anche l'errore di caricamento di pdfium, se c'è stato.
     pub fn avvia(
-        consegna: impl Fn(u64, Chiave, Vec<Pagina>) + Send + 'static,
+        consegna: impl Fn(u64, Chiave, EsitoPagine) + Send + 'static,
         consegna_dettaglio: impl Fn(u64, Chiave, Dettaglio) + Send + 'static,
     ) -> (Self, Option<String>) {
         let (richieste, rx) = channel::<Lavoro>();
@@ -269,6 +271,7 @@ fn contenuto_dettaglio(r: &Richiesta) -> Option<Contenuto> {
             ))
         }
         Formato::Jpeg | Formato::Tiff | Formato::Png => {
+            verifica_anteprima(r.formato, &r.percorso, &r.lavorazione, imp).ok()?;
             let originale = image::open(&r.percorso).ok()?;
             let risoluzione = file::risoluzione_immagine(&r.percorso, r.formato);
             let dimensioni = (originale.width(), originale.height());
@@ -355,16 +358,32 @@ fn dettaglio_raster(img: &Raster, g: Regione) -> Dettaglio {
     }
 }
 
-/// Una richiesta del thread anteprime: i PDF senza pdfium (o illeggibili)
-/// danno zero pagine ma non bloccano il resto (le immagini funzionano comunque).
+fn verifica_anteprima(
+    formato: Formato,
+    percorso: &Path,
+    lav: &Lavorazione,
+    imp: Option<&Impaginazione>,
+) -> Result<(), String> {
+    if formato != Formato::Tiff {
+        return Ok(());
+    }
+    match lavorazione::rifiuto_anteprima_tiff(percorso, lav, imp) {
+        Ok(None) => Ok(()),
+        Ok(Some(motivo)) => Err(motivo.to_owned()),
+        Err(errore) => Err(format!("Verifica del TIFF non riuscita: {errore:#}")),
+    }
+}
+
+/// I PDF senza pdfium (o illeggibili) danno zero pagine senza bloccare il resto.
 fn pagine_per_richiesta(
     pdfium: &Result<Pdfium, String>,
     percorso: &Path,
     formato: Formato,
     lav: &Lavorazione,
     imp: Option<&Impaginazione>,
-) -> Vec<Pagina> {
-    match formato {
+) -> EsitoPagine {
+    verifica_anteprima(formato, percorso, lav, imp)?;
+    Ok(match formato {
         Formato::Pdf => match pdfium {
             Ok(p) => pagine_pdf(p, percorso, lav, imp).unwrap_or_default(),
             Err(_) => Vec::new(),
@@ -373,7 +392,7 @@ fn pagine_per_richiesta(
             immagine(percorso, formato, lav, imp).into_iter().collect()
         }
         Formato::PostScript | Formato::Hpgl2 => Vec::new(),
-    }
+    })
 }
 
 /// Cerca pdfium accanto all'eseguibile, poi (in debug) in `pdfium/<piattaforma>`
@@ -1308,6 +1327,7 @@ mod test {
         let pdf = crea_pdf(&[(595, 842)]);
         assert!(
             pagine_per_richiesta(&senza, &pdf, Formato::Pdf, &Lavorazione::default(), None)
+                .unwrap()
                 .is_empty()
         );
         std::fs::remove_file(&pdf).unwrap();
@@ -1319,6 +1339,7 @@ mod test {
                 &Lavorazione::default(),
                 None
             )
+            .unwrap()
             .is_empty()
         );
         assert!(
@@ -1329,12 +1350,14 @@ mod test {
                 &Lavorazione::default(),
                 None
             )
+            .unwrap()
             .is_empty()
         );
 
         let png = png_valido(60, 40);
         let pagine =
-            pagine_per_richiesta(&senza, &png, Formato::Png, &Lavorazione::default(), None);
+            pagine_per_richiesta(&senza, &png, Formato::Png, &Lavorazione::default(), None)
+                .unwrap();
         std::fs::remove_file(&png).unwrap();
         assert_eq!(pagine.len(), 1);
         // Le misure ci sono sempre, anche senza impaginazione: 60 × 40 px a
@@ -1351,17 +1374,124 @@ mod test {
         let senza: Result<Pdfium, String> = Err(messaggio_pdfium_mancante());
         assert!(
             pagine_per_richiesta(&senza, &p, Formato::Png, &Lavorazione::default(), None)
+                .unwrap()
                 .is_empty()
         );
         assert!(
             pagine_per_richiesta(&senza, &p, Formato::Jpeg, &Lavorazione::default(), None)
+                .unwrap()
                 .is_empty()
         );
         assert!(
             pagine_per_richiesta(&senza, &p, Formato::Tiff, &Lavorazione::default(), None)
+                .unwrap()
                 .is_empty()
         );
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn tiff_con_cornice_segnala_un_errore_di_verifica() {
+        let tiff = file::FileTemporaneo::nuovo("tiff");
+        let lav = Lavorazione {
+            cornice: Some(lavorazione::Cornice::default()),
+            ..Default::default()
+        };
+        let senza_pdfium = Err(messaggio_pdfium_mancante());
+
+        // Durante la sostituzione di un file in coda, il percorso può mancare.
+        let errore =
+            pagine_per_richiesta(&senza_pdfium, tiff.percorso(), Formato::Tiff, &lav, None)
+                .err()
+                .expect("la verifica fallita deve produrre un avviso");
+        assert!(errore.contains("apertura del TIFF"), "{errore}");
+    }
+
+    #[test]
+    fn tiff_multipagina_anteprima_e_zoom_rispettano_il_rifiuto_della_stampa() {
+        use tiff::encoder::{TiffEncoder, colortype::RGB8};
+
+        let senza_pdfium = Err(messaggio_pdfium_mancante());
+        let cornice = Lavorazione {
+            cornice: Some(lavorazione::Cornice::default()),
+            ..Default::default()
+        };
+        let allineamento = Impaginazione {
+            rotolo_mm: 100.0,
+            margine_mm: 5.0,
+            allineamento: impagina::Allineamento::Centro,
+        };
+        let rotolo_stretto = Impaginazione {
+            rotolo_mm: 11.0,
+            ..allineamento
+        };
+        let originale = Lavorazione::default();
+        let scala = Lavorazione {
+            scala: Scala::Percentuale { x: 200.0, y: 200.0 },
+            ..Default::default()
+        };
+        let adatta = Lavorazione {
+            area_foglio_mm: Some((100.0, 150.0)),
+            ..cornice
+        };
+        let regione = Regione {
+            pagina: 0,
+            uv: Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            px: [100, 100],
+        };
+
+        for numero_pagine in [1, 2] {
+            let tiff = file::FileTemporaneo::nuovo("tiff");
+            let percorso = tiff.percorso();
+            {
+                let mut encoder =
+                    TiffEncoder::new(std::fs::File::create(percorso).unwrap()).unwrap();
+                for _ in 0..numero_pagine {
+                    encoder
+                        .write_image::<RGB8>(100, 50, &[0; 100 * 50 * 3])
+                        .unwrap();
+                }
+            }
+
+            let formato = Formato::Tiff;
+            let mut sorgente = None;
+            for (lavorazione, impaginazione, esclusa_se_multipagina) in [
+                (originale, None, false),
+                (cornice, None, true),
+                (scala, None, false),
+                (originale, Some(allineamento), true),
+                (originale, Some(rotolo_stretto), false),
+                (adatta, None, true),
+                (originale, None, false),
+            ] {
+                let imp = impaginazione.as_ref();
+                let stampa = lavorazione::prepara(percorso, formato, &lavorazione, imp);
+                let anteprima =
+                    pagine_per_richiesta(&senza_pdfium, percorso, formato, &lavorazione, imp);
+                let richiesta = Richiesta {
+                    id: 1,
+                    percorso: percorso.to_owned(),
+                    formato,
+                    lavorazione,
+                    impaginazione,
+                };
+                let zoom = dettaglio(&senza_pdfium, &mut sorgente, &richiesta, regione);
+                if numero_pagine > 1 && esclusa_se_multipagina {
+                    let motivo = anteprima
+                        .err()
+                        .expect("l'anteprima deve segnalare il rifiuto");
+                    assert_eq!(
+                        motivo,
+                        stampa.err().expect("la stampa deve rifiutare").to_string()
+                    );
+                    assert!(zoom.is_none());
+                } else {
+                    assert!(stampa.is_ok());
+                    assert_eq!(anteprima.unwrap().len(), 1);
+                    assert!(zoom.is_some());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1457,7 +1587,7 @@ mod test {
         let (tx, rx) = std::sync::mpsc::channel();
         let (anteprime, _) = Anteprime::avvia(
             move |id, _, pagine| {
-                let _ = tx.send((id, pagine.len()));
+                let _ = tx.send((id, pagine.unwrap().len()));
             },
             |_, _, _| {},
         );

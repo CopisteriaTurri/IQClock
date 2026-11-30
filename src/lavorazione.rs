@@ -953,6 +953,58 @@ fn tiff_multipagina(percorso: &Path) -> Result<bool> {
     Ok(lettore.more_images())
 }
 
+fn rifiuto_tiff_multipagina(
+    percorso: &Path,
+    adatta_al_foglio: bool,
+) -> Result<Option<&'static str>> {
+    Ok(tiff_multipagina(percorso)?.then_some(if adatta_al_foglio {
+        "TIFF multipagina: adattamento al foglio non supportato; separa le pagine o disattiva l'adattamento"
+    } else {
+        "TIFF multipagina: cornice e ricomposizione raster non supportate; nessuna pagina elaborata"
+    }))
+}
+
+fn misure_immagine(percorso: &Path, dpi: (f64, f64)) -> Result<(f64, f64)> {
+    let dimensioni = imagesize::size(percorso).context("dimensioni dell'immagine")?;
+    Ok((
+        dimensioni.width as f64 * 25.4 / dpi.0,
+        dimensioni.height as f64 * 25.4 / dpi.1,
+    ))
+}
+
+fn impagina_immagine(
+    imp: &Impaginazione,
+    (larghezza, altezza): (f64, f64),
+    (sx, sy): (f64, f64),
+    cornice: Option<&Cornice>,
+) -> bool {
+    let ingombro = cornice.map_or(0.0, |c| 2.0 * c.ingombro_mm());
+    imp.posiziona(larghezza * sx + ingombro, altezza * sy + ingombro)
+        .is_some()
+}
+
+/// Verifica prima di decodificare i pixel se il TIFF richiederebbe una
+/// lavorazione che la stampa rifiuta. La sola scala conserva le pagine.
+pub fn rifiuto_anteprima_tiff(
+    percorso: &Path,
+    lav: &Lavorazione,
+    imp: Option<&Impaginazione>,
+) -> Result<Option<&'static str>> {
+    if lav.area_foglio_mm.is_some() {
+        return rifiuto_tiff_multipagina(percorso, true);
+    }
+    if lav.cornice.is_some() {
+        return rifiuto_tiff_multipagina(percorso, false);
+    }
+    if let Some(imp) = imp {
+        let mm = misure_immagine(percorso, file::dpi_immagine(percorso, Formato::Tiff))?;
+        if impagina_immagine(imp, mm, lav.fattori(mm.0, mm.1), None) {
+            return rifiuto_tiff_multipagina(percorso, false);
+        }
+    }
+    Ok(None)
+}
+
 /// Immagini: la scala non ricampiona, cambia solo i DPI (la T2600 li rispetta).
 /// JPEG e TIFF partono nel loro formato, con i soli campi della risoluzione
 /// riscritti (vedi `risoluzione.rs`); restano decodifica e TIFF RGB per PNG e
@@ -965,27 +1017,20 @@ fn prepara_immagine(
 ) -> Result<Option<(FileTemporaneo, Formato)>> {
     // Il percorso DPI dei TIFF applica la stessa risoluzione a tutti gli IFD:
     // adattare dalla sola prima pagina potrebbe lasciare le altre fuori foglio.
-    if lav.area_foglio_mm.is_some() && formato == Formato::Tiff && tiff_multipagina(percorso)? {
-        bail!(
-            "TIFF multipagina: adattamento al foglio non supportato; separa le pagine o disattiva l'adattamento"
-        );
+    if lav.area_foglio_mm.is_some()
+        && formato == Formato::Tiff
+        && let Some(motivo) = rifiuto_tiff_multipagina(percorso, true)?
+    {
+        bail!("{motivo}");
     }
     let dpi = file::dpi_immagine(percorso, formato);
-    let dimensioni = imagesize::size(percorso).context("dimensioni dell'immagine")?;
-    let (larghezza, altezza) = (
-        dimensioni.width as f64 * 25.4 / dpi.0,
-        dimensioni.height as f64 * 25.4 / dpi.1,
-    );
-    let (sx, sy) = lav.fattori(larghezza, altezza);
+    let mm = misure_immagine(percorso, dpi)?;
+    let (sx, sy) = lav.fattori(mm.0, mm.1);
     let scala = (sx - 1.0).abs() > 1e-9 || (sy - 1.0).abs() > 1e-9;
     let dpi_scalati = (dpi.0 / sx, dpi.1 / sy);
     let cornice = lav.cornice.as_ref();
     // La cornice fa parte del pezzo: entra nelle misure da mettere sul rotolo.
-    let ingombro = cornice.map_or(0.0, |c| 2.0 * c.ingombro_mm());
-    let impagina = imp.is_some_and(|imp| {
-        imp.posiziona(larghezza * sx + ingombro, altezza * sy + ingombro)
-            .is_some()
-    });
+    let impagina = imp.is_some_and(|imp| impagina_immagine(imp, mm, (sx, sy), cornice));
     if !scala && !impagina && cornice.is_none() {
         return Ok(None);
     }
@@ -1005,10 +1050,10 @@ fn prepara_immagine(
     // La ricomposizione raster gestisce una sola pagina: rifiuta i TIFF
     // multipagina prima di decodificare o produrre un file incompleto.
     // Il percorso dei soli DPI qui sopra conserva invece tutte le pagine.
-    if formato == Formato::Tiff && tiff_multipagina(percorso)? {
-        bail!(
-            "TIFF multipagina: cornice e ricomposizione raster non supportate; nessuna pagina elaborata"
-        );
+    if formato == Formato::Tiff
+        && let Some(motivo) = rifiuto_tiff_multipagina(percorso, false)?
+    {
+        bail!("{motivo}");
     }
 
     let immagine = png::su_bianco(png::decodifica(percorso)?);

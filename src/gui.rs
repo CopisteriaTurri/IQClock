@@ -13,7 +13,8 @@ use eframe::egui::{
 };
 
 use crate::anteprima::{
-    Anteprime, Chiave, Dettaglio, LATO_DETTAGLIO_MAX, PAGINE_DPI_MAX, PAGINE_MAX, Pagina, Regione,
+    Anteprime, Chiave, Dettaglio, EsitoPagine, LATO_DETTAGLIO_MAX, PAGINE_DPI_MAX, PAGINE_MAX,
+    Regione,
 };
 use crate::config::Config;
 use crate::file::{self, InfoFile};
@@ -183,6 +184,7 @@ struct Documento {
     /// Prime pagine renderizzate (vuoto finché non arrivano, o se l'anteprima
     /// non è disponibile).
     pagine: Vec<PaginaMostrata>,
+    errore_anteprima: Option<String>,
     /// DPI effettivi più bassi delle immagini del documento, se misurati.
     dpi: Option<file::DpiStampa>,
     /// true se i DPI sono solo delle prime pagine del PDF.
@@ -213,7 +215,7 @@ const ATTESA_DETTAGLIO: std::time::Duration = std::time::Duration::from_millis(2
 impl Documento {
     fn adattabile_al_foglio(&self) -> bool {
         lavorazione::lavorabile(self.info.formato)
-            && !(self.info.formato == Formato::Tiff && self.info.pagine > 1)
+            && (self.info.formato != Formato::Tiff || self.annidabile)
     }
 
     /// Rilegge misure e idoneità quando il file cambia. Il nuovo id scarta
@@ -226,6 +228,7 @@ impl Documento {
         self.impronta = impronta;
         self.id = nuovo_id;
         self.pagine.clear();
+        self.errore_anteprima = None;
         self.dpi = None;
         self.dpi_parziale = false;
         match file::analizza(&self.percorso) {
@@ -298,8 +301,10 @@ impl Documento {
     /// può prevedere: la pagina resta dritta. Una pagina impaginata da IQClock
     /// è larga quanto la parte stampabile del rotolo e la stampante non la ruota più.
     fn ruotata(&self, n: usize, rotolo_mm: f64) -> bool {
-        self.mm_pagina(n)
-            .is_some_and(|(l, a)| rotazione::ruota(l, a, rotolo_mm))
+        self.errore_anteprima.is_none()
+            && self
+                .mm_pagina(n)
+                .is_some_and(|(l, a)| rotazione::ruota(l, a, rotolo_mm))
     }
 
     /// true se la pagina `n` esce ruotata di 90°, da IQClock o dalla stampante.
@@ -321,7 +326,7 @@ enum Evento {
     Avanzamento(u64, f32),
     Finito(u64, Result<(), String>),
     Stato(Result<StatoStampante, String>),
-    Pagine(u64, Chiave, Vec<Pagina>),
+    Pagine(u64, Chiave, EsitoPagine),
     Dettaglio(u64, Chiave, Dettaglio),
 }
 
@@ -481,6 +486,9 @@ impl App {
                 self.prossimo_id += 1;
                 let lavorazione = Lavorazione {
                     cornice: self.cornice.then_some(self.cornice_attuale()),
+                    area_foglio_mm: self
+                        .area_foglio_attiva()
+                        .filter(|_| lavorazione::lavorabile(info.formato)),
                     ..Default::default()
                 };
                 let imp = self.impaginazione_anteprime;
@@ -502,6 +510,7 @@ impl App {
                     blocca_proporzioni: true,
                     anteprima: (imp, lavorazione),
                     pagine: Vec::new(),
+                    errore_anteprima: None,
                     dpi: None,
                     dpi_parziale: false,
                 });
@@ -681,7 +690,8 @@ impl App {
         self.impaginazione_anteprime = imp;
         let anteprime = &self.anteprime;
         for d in &mut self.documenti {
-            d.lavorazione.area_foglio_mm = area_foglio.filter(|_| d.adattabile_al_foglio());
+            d.lavorazione.area_foglio_mm =
+                area_foglio.filter(|_| lavorazione::lavorabile(d.info.formato));
             if !impagina::impaginabile(d.info.formato) {
                 continue;
             }
@@ -692,6 +702,7 @@ impl App {
                 // pagina bianca del formato finché non arrivano le nuove. Anche i
                 // DPI misurati sono superati: la scala è cambiata.
                 d.pagine.clear();
+                d.errore_anteprima = None;
                 d.dpi = None;
                 d.dpi_parziale = false;
                 anteprime.richiedi(d.id, d.percorso.clone(), d.info.formato, d.lavorazione, imp);
@@ -960,7 +971,7 @@ impl App {
                     self.stato_stampante = Some(r);
                     self.verifica_in_corso = false;
                 }
-                Evento::Pagine(id, chiave, pagine) => {
+                Evento::Pagine(id, chiave, esito) => {
                     // Le pagine nuove arrivano senza dettaglio: quello chiesto
                     // per le vecchie va chiesto di nuovo, anche se la regione è
                     // la stessa.
@@ -978,6 +989,11 @@ impl App {
                         .iter_mut()
                         .find(|d| d.id == id && d.anteprima == chiave)
                     {
+                        let (pagine, errore) = match esito {
+                            Ok(pagine) => (pagine, None),
+                            Err(errore) => (Vec::new(), Some(errore)),
+                        };
+                        d.errore_anteprima = errore;
                         // I DPI sono del documento (il minimo fra le pagine):
                         // arrivano uguali su tutte.
                         d.dpi = pagine.first().and_then(|p| {
@@ -1404,7 +1420,8 @@ impl App {
         let area_foglio = self.area_foglio_attiva();
         for d in &mut self.documenti {
             d.lavorazione.cornice = cornice;
-            d.lavorazione.area_foglio_mm = area_foglio.filter(|_| d.adattabile_al_foglio());
+            d.lavorazione.area_foglio_mm =
+                area_foglio.filter(|_| lavorazione::lavorabile(d.info.formato));
         }
 
         if let Some(i) = self.selezionato {
@@ -1675,6 +1692,9 @@ impl App {
                             didascalia.push_str(" · 90°");
                         }
                         ui.label(RichText::new(didascalia).small());
+                        if let Some(errore) = &d.errore_anteprima {
+                            ui.label(RichText::new(errore).small().color(ARANCIO));
+                        }
                         if !d.info.formati_pagine.is_empty() {
                             ui.label(
                                 RichText::new(file::etichetta_formati(&d.info.formati_pagine))
@@ -1883,7 +1903,9 @@ impl App {
             nota.push_str(&format!(" (mostrate {pagine_visibili})"));
         }
         let tolleranza = rotolo_mm + TOLLERANZA_MM;
-        if misure.iter().any(|(l, a, _)| l.min(*a) > tolleranza) {
+        if let Some(errore) = &d.errore_anteprima {
+            nota.push_str(&format!("\n{errore}"));
+        } else if misure.iter().any(|(l, a, _)| l.min(*a) > tolleranza) {
             nota.push_str("\nAttenzione: una pagina non entra nel rotolo, la stampante la ridimensionerà o taglierà");
         } else if misure.iter().any(|(_, a, r)| *r && *a > tolleranza) {
             nota.push_str(
@@ -2048,7 +2070,9 @@ impl App {
         if d.info.pagine > pagine_visibili {
             nota.push_str(&format!(" (mostrate {pagine_visibili})"));
         }
-        if self.adatta_foglio && d.adattabile_al_foglio() {
+        if let Some(errore) = &d.errore_anteprima {
+            nota.push_str(&format!("\n{errore}"));
+        } else if self.adatta_foglio && d.adattabile_al_foglio() {
             let percentuali: Vec<String> = (0..pagine_visibili)
                 .map(|n| {
                     let base = d.info.pagine_mm.get(n).copied().flatten().or(d.info.mm);
@@ -2072,7 +2096,9 @@ impl App {
         // La stampante non stampa una pagina sul foglio della stessa misura:
         // vuole 5 mm ai lati e 22 mm sul lato d'entrata, e finché non li ha
         // chiede di caricare un foglio più grande (visto sulla T2600).
-        if let Some((l, a)) = misure.iter().flatten().copied().find(|&m| !foglio.entra(m)) {
+        if d.errore_anteprima.is_none()
+            && let Some((l, a)) = misure.iter().flatten().copied().find(|&m| !foglio.entra(m))
+        {
             let (min_l, min_a) = Foglio::foglio_minimo((l, a));
             nota.push_str(&format!(
                 "\nAttenzione: la pagina {l:.0} × {a:.0} mm vuole un foglio di almeno {min_l:.0} × {min_a:.0} mm \
@@ -2784,6 +2810,7 @@ mod test {
             blocca_proporzioni: true,
             anteprima: (None, lav),
             pagine: Vec::new(),
+            errore_anteprima: None,
             dpi: None,
             dpi_parziale: false,
         };
@@ -2792,6 +2819,7 @@ mod test {
         scrivi(2, 80, 90);
         assert!(d.aggiorna_file(2));
         assert!(!d.annidabile);
+        assert!(!d.adattabile_al_foglio());
         assert_ne!(d.info.mm, prima);
         assert_eq!(d.id, 2);
         assert_eq!(d.copie, 3);
@@ -2804,6 +2832,7 @@ mod test {
         scrivi(1, 120, 160);
         assert!(d.aggiorna_file(4));
         assert!(d.annidabile);
+        assert!(d.adattabile_al_foglio());
         assert!(d.mm_pagina(0).is_some());
     }
 }
