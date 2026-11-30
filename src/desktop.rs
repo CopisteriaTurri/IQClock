@@ -16,7 +16,7 @@ pub fn installa(icona_png: &[u8]) -> io::Result<()> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .ok_or_else(|| io::Error::other("cartella dati utente non trovata"))?;
+        .ok_or_else(|| io::Error::other(crate::testi::t().cartella_dati_non_trovata))?;
     scrivi_se_diverso(
         &base.join("icons/hicolor/256x256/apps/iqclock.png"),
         icona_png,

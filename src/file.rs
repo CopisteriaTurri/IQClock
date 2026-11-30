@@ -5,10 +5,11 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::pjl::Formato;
 use crate::png;
+use crate::testi::{Testi, t};
 
 #[derive(Clone, Debug)]
 pub struct InfoFile {
@@ -20,9 +21,7 @@ pub struct InfoFile {
     pub mm: Option<(f64, f64)>,
     /// DPI usati per le immagini e se sono presunti; `None` per gli altri formati.
     pub risoluzione: Option<Risoluzione>,
-    /// Es. "3 pagine · 594 × 841 mm (A1)" oppure
-    /// "4961 × 7016 px · 300 dpi (presunti) · 420 × 594 mm (A2)".
-    pub dettagli: String,
+    pub dettagli: DettagliFile,
     /// Pagine del PDF raggruppate per formato, nell'ordine in cui compaiono.
     /// Vuoto per gli altri formati.
     pub formati_pagine: Formati,
@@ -33,7 +32,59 @@ pub struct InfoFile {
 }
 
 /// Pagine per formato: ("A4", 9), ("320 × 450 mm", 1)…
-pub type Formati = Vec<(String, usize)>;
+/// Il nome è assente quando il PDF non dichiara le dimensioni della pagina.
+pub type Formati = Vec<(Option<String>, usize)>;
+
+#[derive(Clone, Debug)]
+pub enum DettagliFile {
+    Vuoto,
+    Pdf,
+    PdfIlleggibile,
+    PdfCifrato,
+    Immagine {
+        larghezza_px: usize,
+        altezza_px: usize,
+    },
+}
+
+impl InfoFile {
+    pub fn dettagli(&self) -> String {
+        self.dettagli_in(t())
+    }
+
+    fn dettagli_in(&self, testi: &Testi) -> String {
+        match self.dettagli {
+            DettagliFile::Vuoto => String::new(),
+            DettagliFile::Pdf => {
+                let mut dettagli = (testi.pagine)(self.pagine);
+                if self.formati_pagine.len() > 1 {
+                    dettagli.push_str(&format!(
+                        " · {}",
+                        etichetta_formati(&self.formati_pagine, testi)
+                    ));
+                } else if let Some((l, a)) = self.mm {
+                    dettagli.push_str(&format!(" · {l:.0} × {a:.0} mm{}", formato_iso(l, a)));
+                }
+                dettagli
+            }
+            DettagliFile::PdfIlleggibile => (testi.pdf_illeggibile)(testi.apertura),
+            DettagliFile::PdfCifrato => (testi.pdf_illeggibile)(testi.cifrato_serve_password),
+            DettagliFile::Immagine {
+                larghezza_px,
+                altezza_px,
+            } => {
+                let (Some((l, a)), Some(risoluzione)) = (self.mm, self.risoluzione) else {
+                    return String::new();
+                };
+                format!(
+                    "{larghezza_px} × {altezza_px} px · {} · {l:.0} × {a:.0} mm{}",
+                    risoluzione.etichetta_in(testi),
+                    formato_iso(l, a)
+                )
+            }
+        }
+    }
+}
 
 /// Risoluzione usata per un'immagine, in punti per pollice.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,8 +98,12 @@ pub struct Risoluzione {
 impl Risoluzione {
     /// "300 dpi (presunti)", "300 dpi" oppure "150 × 300 dpi".
     pub fn etichetta(&self) -> String {
+        self.etichetta_in(t())
+    }
+
+    fn etichetta_in(&self, testi: &Testi) -> String {
         if self.presunta {
-            format!("{} dpi (presunti)", valore_dpi(self.x))
+            (testi.dpi_presunti)(&valore_dpi(self.x))
         } else if (self.x - self.y).abs() < 0.5 {
             format!("{} dpi", valore_dpi(self.x))
         } else {
@@ -118,23 +173,18 @@ impl DpiStampa {
     pub fn etichetta(&self, soglia: f64) -> String {
         let mut testo = format!("{} dpi", self.valore(soglia));
         if self.presunti {
-            testo = format!("≈ {testo} (DPI del file presunti)");
+            testo = (t().dpi_del_file_presunti)(&testo);
         }
         if self.sotto_soglia(soglia) {
-            testo.push_str(&format!(" — sotto {soglia}"));
+            testo.push_str(&(t().sotto_soglia)(soglia));
         }
         testo
     }
 
     /// "Attenzione: risoluzione 140 dpi, sotto la soglia di 200", solo se serve.
     pub fn avviso(&self, soglia: f64) -> Option<String> {
-        self.sotto_soglia(soglia).then(|| {
-            format!(
-                "Attenzione: risoluzione {} dpi, sotto la soglia di {}",
-                self.valore(soglia),
-                soglia
-            )
-        })
+        self.sotto_soglia(soglia)
+            .then(|| (t().avviso_dpi)(&self.valore(soglia), soglia))
     }
 }
 
@@ -164,7 +214,7 @@ pub fn riconosci(percorso: &Path) -> Result<Formato> {
     } else if matches!(est.as_str(), "plt" | "hpgl" | "hpg" | "hp2" | "prn") {
         Formato::Hpgl2
     } else {
-        bail!("formato non supportato (servono PDF, PNG, PS, TIFF, JPEG o HP-GL/2)")
+        bail!("{}", t().formato_non_supportato)
     })
 }
 
@@ -177,7 +227,7 @@ pub fn analizza(percorso: &Path) -> Result<InfoFile> {
         pagine: 1,
         mm: None,
         risoluzione: None,
-        dettagli: String::new(),
+        dettagli: DettagliFile::Vuoto,
         formati_pagine: Vec::new(),
         pagine_mm: Vec::new(),
     };
@@ -191,22 +241,11 @@ pub fn analizza(percorso: &Path) -> Result<InfoFile> {
             }) => {
                 info.pagine = pagine;
                 info.mm = mm;
-                info.dettagli = if pagine == 1 {
-                    "1 pagina".to_string()
-                } else {
-                    format!("{pagine} pagine")
-                };
-                if formati.len() > 1 {
-                    info.dettagli
-                        .push_str(&format!(" · {}", etichetta_formati(&formati)));
-                } else if let Some((l, a)) = mm {
-                    info.dettagli
-                        .push_str(&format!(" · {l:.0} × {a:.0} mm{}", formato_iso(l, a)));
-                }
+                info.dettagli = DettagliFile::Pdf;
                 info.formati_pagine = formati;
                 info.pagine_mm = misure;
             }
-            Err(e) => info.dettagli = format!("PDF illeggibile: {e}"),
+            Err(dettagli) => info.dettagli = dettagli,
         },
         Formato::Tiff | Formato::Jpeg | Formato::Png => {
             if let Ok(d) = imagesize::size(percorso) {
@@ -217,13 +256,10 @@ pub fn analizza(percorso: &Path) -> Result<InfoFile> {
                 let risoluzione = Risoluzione { x, y, presunta };
                 let (l, a) = (d.width as f64 * 25.4 / x, d.height as f64 * 25.4 / y);
                 info.mm = Some((l, a));
-                info.dettagli = format!(
-                    "{} × {} px · {} · {l:.0} × {a:.0} mm{}",
-                    d.width,
-                    d.height,
-                    risoluzione.etichetta(),
-                    formato_iso(l, a)
-                );
+                info.dettagli = DettagliFile::Immagine {
+                    larghezza_px: d.width,
+                    altezza_px: d.height,
+                };
                 info.risoluzione = Some(risoluzione);
                 info.pagine_mm = vec![Some((l, a))];
             }
@@ -466,11 +502,11 @@ struct Pdf {
     misure: Vec<Option<(f64, f64)>>,
 }
 
-fn leggi_pdf(percorso: &Path) -> Result<Pdf> {
-    let doc = lopdf::Document::load(percorso).context("apertura")?;
+fn leggi_pdf(percorso: &Path) -> Result<Pdf, DettagliFile> {
+    let doc = lopdf::Document::load(percorso).map_err(|_| DettagliFile::PdfIlleggibile)?;
     let pagine = doc.get_pages();
     if pagine.is_empty() && doc.is_encrypted() {
-        bail!("cifrato (serve la password)");
+        return Err(DettagliFile::PdfCifrato);
     }
     let misure: Vec<_> = pagine
         .values()
@@ -479,10 +515,7 @@ fn leggi_pdf(percorso: &Path) -> Result<Pdf> {
     let mm = misure.first().copied().flatten();
     let mut formati = Vec::new();
     for m in misure.iter().copied() {
-        let nome = match m {
-            Some((l, a)) => nome_formato(l, a),
-            None => "misure ignote".to_string(),
-        };
+        let nome = m.map(|(l, a)| nome_formato(l, a));
         aggiungi_formato(&mut formati, nome, 1);
     }
     Ok(Pdf {
@@ -506,7 +539,7 @@ fn nome_formato(l: f64, a: f64) -> String {
 }
 
 /// Somma `n` pagine al formato `nome`, aggiungendolo in fondo se è nuovo.
-pub fn aggiungi_formato(formati: &mut Formati, nome: String, n: usize) {
+pub fn aggiungi_formato(formati: &mut Formati, nome: Option<String>, n: usize) {
     match formati.iter_mut().find(|(f, _)| *f == nome) {
         Some((_, c)) => *c += n,
         None => formati.push((nome, n)),
@@ -515,10 +548,10 @@ pub fn aggiungi_formato(formati: &mut Formati, nome: String, n: usize) {
 
 /// "A4: 9  |  A3: 2  |  320 × 450 mm: 1": formato prima del numero e barre
 /// tra i formati, così il × delle misure non si confonde col conteggio.
-pub fn etichetta_formati(formati: &[(String, usize)]) -> String {
+pub fn etichetta_formati(formati: &[(Option<String>, usize)], testi: &Testi) -> String {
     formati
         .iter()
-        .map(|(f, n)| format!("{f}: {n}"))
+        .map(|(f, n)| format!("{}: {n}", f.as_deref().unwrap_or(testi.misure_ignote)))
         .collect::<Vec<_>>()
         .join("  |  ")
 }
@@ -870,7 +903,7 @@ mod test {
         let info = analizza_bytes(&dir, "a4.pdf", &pdf(&[pagina(pt(210.0), pt(297.0))], None));
         assert_eq!(info.formato, Formato::Pdf);
         assert_eq!(info.pagine, 1);
-        assert_eq!(info.dettagli, "1 pagina · 210 × 297 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 210 × 297 mm (A4)");
         let (l, a) = info.mm.unwrap();
         assert!(
             (l - 210.0).abs() < 0.5 && (a - 297.0).abs() < 0.5,
@@ -898,7 +931,7 @@ mod test {
             );
             let info = analizza(&p).unwrap();
             assert_eq!(
-                info.dettagli,
+                info.dettagli(),
                 format!("1 pagina · {l:.0} × {a:.0} mm ({nome})"),
                 "{nome}"
             );
@@ -911,7 +944,7 @@ mod test {
         let dir = cartella("pdf-custom");
         let info = analizza_bytes(&dir, "custom.pdf", &pdf(&[pagina(800.0, 1200.0)], None));
         // 800 × 1200 pt = 282 × 423 mm: nessun formato ISO.
-        assert_eq!(info.dettagli, "1 pagina · 282 × 423 mm");
+        assert_eq!(info.dettagli(), "1 pagina · 282 × 423 mm");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -921,13 +954,13 @@ mod test {
         let mut p = pagina(pt(210.0), pt(297.0));
         p.ruota = Some(90);
         let info = analizza_bytes(&dir, "ruotato.pdf", &pdf(&[p], None));
-        assert_eq!(info.dettagli, "1 pagina · 297 × 210 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 297 × 210 mm (A4)");
 
         // 180° non scambia le misure.
         let mut dritto = pagina(pt(210.0), pt(297.0));
         dritto.ruota = Some(180);
         let info = analizza_bytes(&dir, "capovolto.pdf", &pdf(&[dritto], None));
-        assert_eq!(info.dettagli, "1 pagina · 210 × 297 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 210 × 297 mm (A4)");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -939,7 +972,7 @@ mod test {
             "padre90.pdf",
             &pdf_con_padre(&[pagina(pt(210.0), pt(297.0))], None, Some(90)),
         );
-        assert_eq!(info.dettagli, "1 pagina · 297 × 210 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 297 × 210 mm (A4)");
 
         // La rotazione più vicina alla pagina ha la precedenza.
         let mut figlio = pagina(pt(210.0), pt(297.0));
@@ -949,7 +982,7 @@ mod test {
             "figlio180.pdf",
             &pdf_con_padre(&[figlio], None, Some(90)),
         );
-        assert_eq!(info.dettagli, "1 pagina · 210 × 297 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 210 × 297 mm (A4)");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -965,7 +998,7 @@ mod test {
             "padre.pdf",
             &pdf_con_padre(&[senza_niente], Some((pt(210.0), pt(297.0))), Some(-90)),
         );
-        assert_eq!(info.dettagli, "1 pagina · 297 × 210 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 297 × 210 mm (A4)");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -981,7 +1014,7 @@ mod test {
             "ereditato.pdf",
             &pdf(&[senza_media_box], Some((pt(594.0), pt(841.0)))),
         );
-        assert_eq!(info.dettagli, "1 pagina · 594 × 841 mm (A1)");
+        assert_eq!(info.dettagli(), "1 pagina · 594 × 841 mm (A1)");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1001,7 +1034,7 @@ mod test {
         let dir = cartella("pdf-parent-rotto");
         let dati = con_parent(&pdf(&[pagina(pt(210.0), pt(297.0))], None), Some((999, 0)));
         let info = analizza_bytes(&dir, "rotto.pdf", &dati);
-        assert_eq!(info.dettagli, "1 pagina · 210 × 297 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 210 × 297 mm (A4)");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1010,7 +1043,7 @@ mod test {
         let dir = cartella("pdf-parent-ciclico");
         let dati = con_parent(&pdf(&[pagina(pt(210.0), pt(297.0))], None), None);
         let info = analizza_bytes(&dir, "ciclo.pdf", &dati);
-        assert_eq!(info.dettagli, "1 pagina · 210 × 297 mm (A4)");
+        assert_eq!(info.dettagli(), "1 pagina · 210 × 297 mm (A4)");
 
         let senza_media_box = PaginaTest {
             media_box: None,
@@ -1028,8 +1061,8 @@ mod test {
         let pagine = [pagina(pt(594.0), pt(841.0)); 3];
         let info = analizza_bytes(&dir, "tre.pdf", &pdf(&pagine, None));
         assert_eq!(info.pagine, 3);
-        assert_eq!(info.dettagli, "3 pagine · 594 × 841 mm (A1)");
-        assert_eq!(info.formati_pagine, [("A1".to_string(), 3)]);
+        assert_eq!(info.dettagli(), "3 pagine · 594 × 841 mm (A1)");
+        assert_eq!(info.formati_pagine, [(Some("A1".to_string()), 3)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1051,7 +1084,7 @@ mod test {
         assert_eq!(info.pagine, 6);
         // Primo apparso, primo elencato; l'orientamento non separa i formati.
         assert_eq!(
-            info.dettagli,
+            info.dettagli(),
             "6 pagine · A4: 3  |  A3: 2  |  320 × 450 mm: 1"
         );
         // La prima pagina resta quella dell'anteprima.
@@ -1072,18 +1105,22 @@ mod test {
         };
         let pagine = [pagina(pt(210.0), pt(297.0)), senza_media_box];
         let info = analizza_bytes(&dir, "ignoti.pdf", &pdf(&pagine, None));
-        assert_eq!(info.dettagli, "2 pagine · A4: 1  |  misure ignote: 1");
+        assert_eq!(info.dettagli(), "2 pagine · A4: 1  |  misure ignote: 1");
+        assert_eq!(
+            info.dettagli_in(&crate::testi::EN),
+            "2 pages · A4: 1  |  size unknown: 1"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn formati_si_sommano_tra_file() {
         let mut totale = Vec::new();
-        aggiungi_formato(&mut totale, "A4".into(), 3);
-        aggiungi_formato(&mut totale, "A3".into(), 1);
-        aggiungi_formato(&mut totale, "A4".into(), 2);
-        assert_eq!(etichetta_formati(&totale), "A4: 5  |  A3: 1");
-        assert_eq!(etichetta_formati(&[]), "");
+        aggiungi_formato(&mut totale, Some("A4".into()), 3);
+        aggiungi_formato(&mut totale, Some("A3".into()), 1);
+        aggiungi_formato(&mut totale, Some("A4".into()), 2);
+        assert_eq!(etichetta_formati(&totale, t()), "A4: 5  |  A3: 1");
+        assert_eq!(etichetta_formati(&[], t()), "");
     }
 
     #[test]
@@ -1092,7 +1129,7 @@ mod test {
         let info = analizza_bytes(&dir, "vuoto.pdf", &pdf(&[], None));
         assert_eq!(info.pagine, 0);
         assert_eq!(info.mm, None);
-        assert_eq!(info.dettagli, "0 pagine");
+        assert_eq!(info.dettagli(), "0 pagine");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1101,9 +1138,9 @@ mod test {
         let dir = cartella("pdf-rotto");
         let info = analizza_bytes(&dir, "rotto.pdf", b"%PDF-1.7\nquesto non e un pdf");
         assert!(
-            info.dettagli.starts_with("PDF illeggibile: "),
+            info.dettagli().starts_with("PDF illeggibile: "),
             "{}",
-            info.dettagli
+            info.dettagli()
         );
         assert_eq!(info.pagine, 1);
         assert_eq!(info.mm, None);
@@ -1137,7 +1174,7 @@ mod test {
         // Senza password le pagine non sono leggibili: meglio dirlo che
         // mostrare "0 pagine".
         assert_eq!(
-            info.dettagli,
+            info.dettagli(),
             "PDF illeggibile: cifrato (serve la password)"
         );
         assert_eq!(info.mm, None);
@@ -1162,7 +1199,8 @@ mod test {
             assert_eq!(info.formato, atteso, "{nome}");
             assert_eq!(info.pagine, 1, "{nome}");
             assert_eq!(
-                info.dettagli, "40 × 30 px · 300 dpi (presunti) · 3 × 3 mm",
+                info.dettagli(),
+                "40 × 30 px · 300 dpi (presunti) · 3 × 3 mm",
                 "{nome}"
             );
             assert_eq!(
@@ -1399,7 +1437,7 @@ mod test {
         );
         let (l, a) = info.mm.unwrap();
         assert!((l - 50.8).abs() < 0.1 && (a - 25.4).abs() < 0.1);
-        assert!(info.dettagli.contains("150 dpi"), "{}", info.dettagli);
+        assert!(info.dettagli().contains("150 dpi"), "{}", info.dettagli());
 
         // Unità relativa: DPI assenti, si usano i 300 presunti.
         let info = analizza_bytes(&dir, "presunti.tif", &tiff_le(300, 150, 300, 300, 1));
@@ -1414,9 +1452,9 @@ mod test {
         let (l, a) = info.mm.unwrap();
         assert!((l - 25.4).abs() < 0.1 && (a - 12.7).abs() < 0.1);
         assert!(
-            info.dettagli.contains("300 dpi (presunti)"),
+            info.dettagli().contains("300 dpi (presunti)"),
             "{}",
-            info.dettagli
+            info.dettagli()
         );
 
         let _ = std::fs::remove_dir_all(dir);
@@ -1508,7 +1546,7 @@ mod test {
         assert_eq!(info.formato, Formato::Hpgl2);
         assert_eq!(info.pagine, 1);
         assert_eq!(info.mm, None);
-        assert!(info.dettagli.is_empty());
+        assert!(info.dettagli().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::testi::SceltaLingua;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub host: String,
@@ -24,6 +26,8 @@ pub struct Config {
     /// da mostrare tutte le sezioni del pannello senza scorrere.
     pub finestra_larghezza_px: u32,
     pub finestra_altezza_px: u32,
+    /// Lingua dell'interfaccia: `auto` segue il sistema (#22).
+    pub lingua: SceltaLingua,
 }
 
 impl Default for Config {
@@ -43,6 +47,7 @@ impl Default for Config {
             nesting_distanza_mm: 5.0,
             finestra_larghezza_px: 1200,
             finestra_altezza_px: 1000,
+            lingua: SceltaLingua::Auto,
         }
     }
 }
@@ -147,6 +152,11 @@ impl Config {
                         c.finestra_altezza_px = px;
                     }
                 }
+                "lingua" => {
+                    if let Some(l) = SceltaLingua::da_codice(v) {
+                        c.lingua = l;
+                    }
+                }
                 _ => {}
             }
         }
@@ -162,7 +172,7 @@ impl Config {
         let _ = std::fs::write(
             p,
             format!(
-                "host={}\nporta={}\nrotolo_mm={}\nmargine_mm={}\nsoglia_dpi={}\ncornice_distanza_mm={}\ncornice_spessore_mm={}\nnesting={}\nnesting_ruota={}\nnesting_distanza_mm={}\nfinestra_larghezza_px={}\nfinestra_altezza_px={}\n",
+                "host={}\nporta={}\nrotolo_mm={}\nmargine_mm={}\nsoglia_dpi={}\ncornice_distanza_mm={}\ncornice_spessore_mm={}\nnesting={}\nnesting_ruota={}\nnesting_distanza_mm={}\nfinestra_larghezza_px={}\nfinestra_altezza_px={}\nlingua={}\n",
                 self.host,
                 self.porta,
                 self.larghezza_rotolo_mm,
@@ -174,7 +184,8 @@ impl Config {
                 self.nesting_ruota,
                 self.nesting_distanza_mm,
                 self.finestra_larghezza_px,
-                self.finestra_altezza_px
+                self.finestra_altezza_px,
+                self.lingua.codice()
             ),
         );
     }
@@ -231,6 +242,7 @@ mod test {
             nesting_distanza_mm: 8.0,
             finestra_larghezza_px: 1400,
             finestra_altezza_px: 900,
+            lingua: SceltaLingua::Fissa(crate::testi::Lingua::Inglese),
         };
         c.salva_su(&p);
         let riletta = Config::carica_da(&p);
@@ -267,6 +279,7 @@ mod test {
             "cornice_spessore_mm=dritta\n",
             "finestra_altezza_px=10\n",
             "finestra_larghezza_px=larga\n",
+            "lingua=klingon\n",
         ] {
             std::fs::write(&p, assurda).unwrap();
             assert_eq!(Config::carica_da(&p), Config::default(), "{assurda:?}");

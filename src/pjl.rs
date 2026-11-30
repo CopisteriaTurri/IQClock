@@ -96,12 +96,13 @@ impl Sorgente {
     }
 
     pub fn etichetta(self) -> &'static str {
+        let t = crate::testi::t();
         match self {
-            Sorgente::Stampante => "Come da stampante",
-            Sorgente::Auto => "Automatico",
-            Sorgente::Rotolo1 => "Rotolo 1",
-            Sorgente::Rotolo2 => "Rotolo 2",
-            Sorgente::Foglio => "Foglio singolo",
+            Sorgente::Stampante => t.come_da_stampante,
+            Sorgente::Auto => t.automatico,
+            Sorgente::Rotolo1 => t.rotolo_1,
+            Sorgente::Rotolo2 => t.rotolo_2,
+            Sorgente::Foglio => t.foglio_singolo,
         }
     }
 }
@@ -145,6 +146,11 @@ fn pulisci_nome(nome: &str) -> String {
         .filter(|c| !c.is_control() && *c != '"')
         .take(80)
         .collect()
+}
+
+/// Nome del job PJL per il nesting, indipendente dalla lingua.
+pub fn nome_job_nesting(documenti: usize) -> String {
+    format!("Nesting ({documenti} file)")
 }
 
 /// Testo PJL che precede i dati del file (UEL incluso).

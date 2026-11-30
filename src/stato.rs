@@ -4,6 +4,7 @@
 use anyhow::Result;
 
 use crate::snmp::{self, Client, Valore};
+use crate::testi::t;
 
 const MODELLO: &str = "1.3.6.1.2.1.25.3.2.1.3.1"; // hrDeviceDescr
 const STATO_STAMPANTE: &str = "1.3.6.1.2.1.25.3.5.1.1.1"; // hrPrinterStatus
@@ -29,10 +30,36 @@ const HP_COL_RIMANENZA: u32 = 11;
 /// Il prtMarkerSuppliesLevel standard su questa stampante non è implementato.
 const LIVELLI_HP: &str = "1.3.6.1.4.1.11.2.3.9.4.2.1.4.1.5.4";
 
+/// Colore di una cartuccia HP 730: un'enumerazione e non un testo, così la GUI
+/// sceglie il colore della barra senza dipendere dalla lingua.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inchiostro {
+    Ciano,
+    Magenta,
+    Giallo,
+    NeroOpaco,
+    Grigio,
+    NeroFotografico,
+}
+
+impl Inchiostro {
+    pub fn nome(self) -> &'static str {
+        let t = t();
+        match self {
+            Inchiostro::Ciano => t.ciano,
+            Inchiostro::Magenta => t.magenta,
+            Inchiostro::Giallo => t.giallo,
+            Inchiostro::NeroOpaco => t.nero_opaco,
+            Inchiostro::Grigio => t.grigio,
+            Inchiostro::NeroFotografico => t.nero_fotografico,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Cartuccia {
     pub nome: String,
-    pub colore: Option<&'static str>,
+    pub colore: Option<Inchiostro>,
     pub percentuale: Option<i64>,
 }
 
@@ -51,15 +78,16 @@ pub struct Ingresso {
 impl Ingresso {
     /// prtInputStatus è una maschera di bit (RFC 3805, PrtSubUnitStatusTC).
     pub fn descrizione(&self) -> &'static str {
+        let t = t();
         if self.stato & 32 != 0 {
-            "offline"
+            t.ingresso_offline
         } else if self.stato & 16 != 0 {
-            "vuoto / da caricare"
+            t.ingresso_vuoto
         } else {
             match self.stato & 7 {
-                0 | 2 => "pronto",
-                4 | 6 => "in uso",
-                _ => "non disponibile",
+                0 | 2 => t.ingresso_pronto,
+                4 | 6 => t.ingresso_in_uso,
+                _ => t.ingresso_non_disponibile,
             }
         }
     }
@@ -79,9 +107,9 @@ impl Ingresso {
         }
         if let Some(r) = self.rimanenti_mm {
             if r >= 1000.0 {
-                s.push_str(&format!(", restano {:.1} m", r / 1000.0));
+                s.push_str(&format!(", {}", (t().restano_m)(r / 1000.0)));
             } else {
-                s.push_str(&format!(", restano {r:.0} mm"));
+                s.push_str(&format!(", {}", (t().restano_mm)(r)));
             }
         }
         s
@@ -99,19 +127,20 @@ pub struct StatoStampante {
 
 impl StatoStampante {
     pub fn descrizione(&self) -> String {
+        let t = t();
         let base = match self.stampante {
-            Some(3) => "pronta",
-            Some(4) => "sta stampando",
-            Some(5) => "in riscaldamento",
+            Some(3) => t.stampante_pronta,
+            Some(4) => t.stampante_in_stampa,
+            Some(5) => t.stampante_in_riscaldamento,
             _ => match self.dispositivo {
-                Some(5) => "ferma (errore)",
-                _ => "stato sconosciuto",
+                Some(5) => t.stampante_ferma,
+                _ => t.stato_sconosciuto,
             },
         };
         match self.dispositivo {
-            Some(3) => format!("{base} — con avvisi"),
+            Some(3) => (t.con_avvisi)(base),
             // Se la base viene già da hrDeviceStatus, l'errore è già detto.
-            Some(5) if matches!(self.stampante, Some(3..=5)) => format!("{base} — errore"),
+            Some(5) if matches!(self.stampante, Some(3..=5)) => (t.con_errore)(base),
             _ => base.to_string(),
         }
     }
@@ -210,20 +239,21 @@ struct RigaHp {
 }
 
 /// Colore delle cartucce HP 730 dal codice prodotto (300 ml e 130 ml).
-fn colore_hp730(nome: &str) -> Option<&'static str> {
-    const CODICI: [(&str, &str); 12] = [
-        ("P2V62A", "Ciano"),
-        ("P2V63A", "Magenta"),
-        ("P2V64A", "Giallo"),
-        ("P2V65A", "Nero opaco"),
-        ("P2V66A", "Grigio"),
-        ("P2V67A", "Nero fotografico"),
-        ("P2V68A", "Ciano"),
-        ("P2V69A", "Magenta"),
-        ("P2V70A", "Giallo"),
-        ("P2V71A", "Nero opaco"),
-        ("P2V72A", "Grigio"),
-        ("P2V73A", "Nero fotografico"),
+fn colore_hp730(nome: &str) -> Option<Inchiostro> {
+    use Inchiostro::*;
+    const CODICI: [(&str, Inchiostro); 12] = [
+        ("P2V62A", Ciano),
+        ("P2V63A", Magenta),
+        ("P2V64A", Giallo),
+        ("P2V65A", NeroOpaco),
+        ("P2V66A", Grigio),
+        ("P2V67A", NeroFotografico),
+        ("P2V68A", Ciano),
+        ("P2V69A", Magenta),
+        ("P2V70A", Giallo),
+        ("P2V71A", NeroOpaco),
+        ("P2V72A", Grigio),
+        ("P2V73A", NeroFotografico),
     ];
     CODICI
         .iter()
@@ -364,7 +394,7 @@ mod test {
         assert_eq!(s.ingressi[1].descrizione(), "vuoto / da caricare");
         assert!(!s.ingressi[1].pronto());
         assert_eq!(s.cartucce.len(), 2);
-        assert_eq!(s.cartucce[0].colore, Some("Ciano"));
+        assert_eq!(s.cartucce[0].colore, Some(Inchiostro::Ciano));
         assert_eq!(s.cartucce[0].percentuale, Some(87));
         assert_eq!(s.cartucce[1].colore, None);
         assert_eq!(s.cartucce[1].percentuale, None);
@@ -476,10 +506,13 @@ mod test {
 
     #[test]
     fn colori_hp730() {
-        assert_eq!(colore_hp730("HP 730 130ML ( P2V63A )"), Some("Magenta"));
+        assert_eq!(
+            colore_hp730("HP 730 130ML ( P2V63A )"),
+            Some(Inchiostro::Magenta)
+        );
         assert_eq!(
             colore_hp730("HP 730 300ML ( P2V73A )"),
-            Some("Nero fotografico")
+            Some(Inchiostro::NeroFotografico)
         );
         assert_eq!(colore_hp730("altro"), None);
     }

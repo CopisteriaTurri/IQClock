@@ -1266,6 +1266,7 @@ dependencies = [
  "lopdf",
  "pdfium-render",
  "rfd",
+ "sys-locale",
  "tiff",
  "winit",
  "winresource",

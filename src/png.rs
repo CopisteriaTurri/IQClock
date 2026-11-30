@@ -19,6 +19,7 @@ use tiff::encoder::Rational;
 use tiff::encoder::compression::{CompressionAlgorithm, Lzw};
 
 use crate::file::{DPI_IMMAGINI, FileTemporaneo, dpi_plausibili};
+use crate::testi::t;
 
 /// Firma di un file PNG (8 byte).
 pub const FIRMA: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -79,7 +80,7 @@ pub fn decodifica(percorso: &Path) -> Result<DynamicImage> {
     lettore.no_limits();
     lettore
         .decode()
-        .with_context(|| format!("lettura di {}", percorso.display()))
+        .with_context(|| (t().lettura_di)(&percorso.display().to_string()))
 }
 
 /// Scrive un TIFF RGB 8 bit (LZW con predittore) in un file temporaneo, una
@@ -97,8 +98,7 @@ pub fn tiff_temporaneo(
 ) -> Result<FileTemporaneo> {
     let dest = FileTemporaneo::nuovo("tiff");
     let mut out = BufWriter::new(File::create(dest.percorso())?);
-    scrivi_tiff(&mut out, larghezza, altezza, (dpi_x, dpi_y), riga)
-        .context("scrittura del TIFF")?;
+    scrivi_tiff(&mut out, larghezza, altezza, (dpi_x, dpi_y), riga).context(t().scrittura_tiff)?;
     out.flush()?;
     Ok(dest)
 }
@@ -131,7 +131,7 @@ fn scrivi_tiff<W: Write + Seek>(
             }
         }
         let n = Lzw.write_to(out, &striscia)?;
-        offset_strisce.push(u32::try_from(posizione).context("TIFF oltre 4 GB")?);
+        offset_strisce.push(u32::try_from(posizione).context(t().tiff_oltre_4_gb)?);
         byte_strisce.push(n as u32);
         posizione += n;
     }
@@ -197,7 +197,7 @@ fn scrivi_tiff<W: Write + Seek>(
     out.seek(SeekFrom::Start(4))?;
     out.write_all(
         &u32::try_from(directory)
-            .context("TIFF oltre 4 GB")?
+            .context(t().tiff_oltre_4_gb)?
             .to_le_bytes(),
     )?;
     Ok(())

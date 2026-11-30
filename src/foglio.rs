@@ -24,6 +24,7 @@
 
 use crate::lavorazione::FormatoIso;
 use crate::rotazione::TOLLERANZA_MM;
+use crate::testi::t;
 
 /// Spazio che la stampante si prende ai lati del foglio.
 pub const MARGINE_LATO_MM: f64 = 5.0;
@@ -114,20 +115,9 @@ impl Foglio {
     pub fn etichetta(&self) -> String {
         match self.scelta {
             SceltaFoglio::Stampante => {
-                format!(
-                    "Dalla stampante: {:.0} × {:.0} mm",
-                    self.larghezza_mm, self.altezza_mm
-                )
+                (t().foglio_dalla_stampante)(self.larghezza_mm, self.altezza_mm)
             }
-            SceltaFoglio::Iso(f) => format!(
-                "{} {}",
-                f.etichetta(),
-                if self.verticale() {
-                    "verticale"
-                } else {
-                    "orizzontale"
-                }
-            ),
+            SceltaFoglio::Iso(f) => (t().foglio_iso)(f.etichetta(), self.verticale()),
             SceltaFoglio::Mano => {
                 format!("{:.0} × {:.0} mm", self.larghezza_mm, self.altezza_mm)
             }

@@ -18,6 +18,7 @@ use crate::impagina::{self, Impaginazione};
 use crate::lavorazione::{self, Lavorazione};
 use crate::pjl::Formato;
 use crate::png;
+use crate::testi::t;
 
 /// Pagine renderizzate per documento (quante ne mostra l'anteprima sul rotolo).
 pub const PAGINE_MAX: usize = 4;
@@ -167,7 +168,7 @@ impl Anteprime {
         });
         let errore = esito_rx
             .recv()
-            .unwrap_or_else(|_| Some("thread anteprime terminato".into()));
+            .unwrap_or_else(|_| Some(t().thread_anteprime_terminato.into()));
         (Self { richieste }, errore)
     }
 
@@ -370,7 +371,7 @@ fn verifica_anteprima(
     match lavorazione::rifiuto_anteprima_tiff(percorso, lav, imp) {
         Ok(None) => Ok(()),
         Ok(Some(motivo)) => Err(motivo.to_owned()),
-        Err(errore) => Err(format!("Verifica del TIFF non riuscita: {errore:#}")),
+        Err(errore) => Err((t().verifica_tiff_non_riuscita)(&format!("{errore:#}"))),
     }
 }
 
@@ -401,7 +402,8 @@ fn carica_pdfium() -> Result<Pdfium, String> {
     #[allow(unused_mut)]
     let mut cartelle = cartelle_pdfium();
     #[cfg(feature = "pdfium-incluso")]
-    cartelle.push(estrai_pdfium().map_err(|e| format!("estrazione di pdfium non riuscita: {e}"))?);
+    cartelle
+        .push(estrai_pdfium().map_err(|e| (t().estrazione_pdfium_non_riuscita)(&e.to_string()))?);
     carica_pdfium_in(&cartelle, true)
 }
 
@@ -466,10 +468,7 @@ fn carica_pdfium_in(cartelle: &[PathBuf], con_fallback_sistema: bool) -> Result<
 }
 
 fn messaggio_pdfium_mancante() -> String {
-    format!(
-        "{} non trovata accanto all'eseguibile: anteprima dei PDF non disponibile",
-        Pdfium::pdfium_platform_library_name().to_string_lossy()
-    )
+    (t().pdfium_mancante)(&Pdfium::pdfium_platform_library_name().to_string_lossy())
 }
 
 const PIATTAFORMA: &str = if cfg!(windows) {
@@ -500,7 +499,7 @@ fn estrai_pdfium() -> std::io::Result<PathBuf> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         })
-        .ok_or_else(|| std::io::Error::other("cartella di cache non trovata"))?;
+        .ok_or_else(|| std::io::Error::other(t().cartella_cache_non_trovata))?;
     let dir = base.join("iqclock");
     let lib = Pdfium::pdfium_platform_library_name_at_path(&dir);
     if std::fs::read(&lib).ok().as_deref() != Some(PDFIUM_INCLUSO) {

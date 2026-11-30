@@ -8,6 +8,8 @@
 
 use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2};
 
+use crate::testi::t;
+
 /// Lato di un millimetro di carta, in punti dello schermo, allo zoom massimo:
 /// circa quattro volte la misura reale su uno schermo a 96 DPI, abbastanza per
 /// vedere la cornice di taglio da 0,25 mm e i 3 mm che la separano dal pezzo.
@@ -109,7 +111,7 @@ impl Vista {
                         ui.horizontal(|ui| {
                             let meno = ui
                                 .add_enabled(zoom > 1.0, egui::Button::new("−"))
-                                .on_hover_text("Riduci");
+                                .on_hover_text(t().riduci);
                             if meno.clicked() {
                                 self.ingrandisci(scena, 1.0 / PASSO, zoom_max);
                             }
@@ -119,17 +121,13 @@ impl Vista {
                                     egui::Button::new(format!("{:.0}%", zoom * 100.0))
                                         .min_size(Vec2::new(52.0, 0.0)),
                                 )
-                                .on_hover_text(
-                                    "Torna ad «Adatta» (anche con doppio clic sull'anteprima)",
-                                );
+                                .on_hover_text(t().suggerimento_zoom_adatta);
                             if percentuale.clicked() {
                                 self.rettangolo = None;
                             }
                             let piu = ui
                                 .add_enabled(zoom < zoom_max * 0.999, egui::Button::new("+"))
-                                .on_hover_text(
-                                    "Ingrandisci (anche con la rotellina; trascina per spostarti)",
-                                );
+                                .on_hover_text(t().suggerimento_ingrandisci);
                             if piu.clicked() {
                                 self.ingrandisci(scena, PASSO, zoom_max);
                             }
