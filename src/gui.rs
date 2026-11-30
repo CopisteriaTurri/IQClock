@@ -961,6 +961,16 @@ impl App {
                     self.verifica_in_corso = false;
                 }
                 Evento::Pagine(id, chiave, pagine) => {
+                    // Le pagine nuove arrivano senza dettaglio: quello chiesto
+                    // per le vecchie va chiesto di nuovo, anche se la regione è
+                    // la stessa.
+                    if self
+                        .dettagli_chiesti
+                        .as_ref()
+                        .is_some_and(|(i, c, _)| *i == id && *c == chiave)
+                    {
+                        self.dettagli_chiesti = None;
+                    }
                     // Se nel frattempo è cambiata scala o impaginazione, queste
                     // pagine sono superate: arriveranno quelle giuste.
                     if let Some(d) = self
@@ -998,6 +1008,15 @@ impl App {
                     }
                 }
                 Evento::Dettaglio(id, chiave, dettaglio) => {
+                    // Un dettaglio arrivato tardi, per un documento che non si
+                    // guarda più, occuperebbe di nuovo la scheda video.
+                    if !self
+                        .dettagli_chiesti
+                        .as_ref()
+                        .is_some_and(|(i, c, _)| *i == id && *c == chiave)
+                    {
+                        continue;
+                    }
                     let n = dettaglio.regione.pagina;
                     if let Some(p) = self
                         .documenti

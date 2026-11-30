@@ -91,14 +91,15 @@ enum Lavoro {
 struct SorgenteDettaglio {
     id: u64,
     chiave: Chiave,
-    contenuto: Option<Contenuto>,
+    contenuto: Contenuto,
 }
 
 enum Contenuto {
     /// Il PDF che parte (composto, o l'originale se non c'è niente da fare).
     Pdf(Vec<u8>),
-    /// L'immagine composta come parte, in pixel non ancora deformati.
-    Raster(image::RgbImage),
+    /// L'immagine composta come parte, in pixel non ancora deformati: la
+    /// pagina impaginata si compone solo nella regione chiesta.
+    Raster(Raster),
 }
 
 /// Cosa è stato chiesto: impaginazione e lavorazione. Torna con le pagine,
@@ -224,12 +225,13 @@ fn dettaglio(
         .is_some_and(|s| s.id == r.id && s.chiave == chiave)
     {
         // Il vecchio si libera prima di comporre il nuovo: possono essere
-        // centinaia di MB.
+        // centinaia di MB. Un errore non resta in memoria: alla prossima
+        // regione si riprova a leggere il file.
         *sorgente = None;
         *sorgente = Some(SorgenteDettaglio {
             id: r.id,
             chiave,
-            contenuto: contenuto_dettaglio(r),
+            contenuto: contenuto_dettaglio(r)?,
         });
     }
     let g = Regione {
@@ -245,7 +247,7 @@ fn dettaglio(
     if !g.uv.is_positive() {
         return None;
     }
-    match sorgente.as_ref()?.contenuto.as_ref()? {
+    match &sorgente.as_ref()?.contenuto {
         Contenuto::Pdf(dati) => dettaglio_pdf(pdfium.as_ref().ok()?, dati, g),
         Contenuto::Raster(img) => (g.pagina == 0).then(|| dettaglio_raster(img, g)),
     }
@@ -328,20 +330,14 @@ fn dettaglio_pdf(pdfium: &Pdfium, dati: &[u8], g: Regione) -> Option<Dettaglio> 
 
 /// Ritaglia la regione dai pixel composti, allargata ai pixel interi, e la
 /// porta ai pixel chiesti (con le proporzioni della regione sulla pagina).
-fn dettaglio_raster(img: &image::RgbImage, g: Regione) -> Dettaglio {
-    let (l, a) = (img.width() as f32, img.height() as f32);
+fn dettaglio_raster(img: &Raster, g: Regione) -> Dettaglio {
+    let (l, a) = img.dimensioni();
+    let (l, a) = (l as f32, a as f32);
     let x0 = (g.uv.min.x * l).floor().clamp(0.0, l - 1.0);
     let y0 = (g.uv.min.y * a).floor().clamp(0.0, a - 1.0);
     let x1 = (g.uv.max.x * l).ceil().clamp(x0 + 1.0, l);
     let y1 = (g.uv.max.y * a).ceil().clamp(y0 + 1.0, a);
-    let ritaglio = image::imageops::crop_imm(
-        img,
-        x0 as u32,
-        y0 as u32,
-        (x1 - x0) as u32,
-        (y1 - y0) as u32,
-    )
-    .to_image();
+    let ritaglio = img.ritaglio(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
     // Più pixel di quelli che ci sono non servono: si ingrandisce la texture.
     let px = [
         g.px[0].min(ritaglio.width()).max(1),
@@ -668,7 +664,7 @@ fn immagine(
     // I DPI effettivi sono quelli del file divisi per la scala (la pagina non
     // viene ricampionata).
     let dpi_min = Some((risoluzione.x / sx).min(risoluzione.y / sy));
-    let mut img = deforma(c.img, c.fattori.0, c.fattori.1);
+    let mut img = deforma(c.img.intera(), c.fattori.0, c.fattori.1);
     if c.impaginata {
         img = image::DynamicImage::ImageRgb8(img)
             .thumbnail(LATO_MAX as u32, LATO_MAX as u32)
@@ -689,10 +685,42 @@ fn immagine(
     })
 }
 
+/// I pixel di un'immagine composta: l'immagine stessa, oppure il pezzo con
+/// cornice o impaginato, che si compone riga per riga quando serve.
+enum Raster {
+    Semplice(image::RgbImage),
+    Composto(impagina::RasterComposto),
+}
+
+impl Raster {
+    fn dimensioni(&self) -> (u32, u32) {
+        match self {
+            Raster::Semplice(img) => img.dimensions(),
+            Raster::Composto(c) => (c.larghezza_px, c.altezza_px()),
+        }
+    }
+
+    /// Tutta l'immagine (per la miniatura, che è piccola).
+    fn intera(self) -> image::RgbImage {
+        match self {
+            Raster::Semplice(img) => img,
+            Raster::Composto(c) => c.su_rotolo(),
+        }
+    }
+
+    /// Solo il rettangolo chiesto (per il dettaglio dello zoom).
+    fn ritaglio(&self, x: u32, y: u32, l: u32, a: u32) -> image::RgbImage {
+        match self {
+            Raster::Semplice(img) => image::imageops::crop_imm(img, x, y, l, a).to_image(),
+            Raster::Composto(c) => c.ritaglio(x, y, l, a),
+        }
+    }
+}
+
 /// Un'immagine composta come parte (scala, cornice, impaginazione), in pixel
 /// non ancora portati alle proporzioni di stampa.
 struct ImmagineComposta {
-    img: image::RgbImage,
+    img: Raster,
     /// mm per pixel su x e y a meno di una costante: vedi [`deforma`].
     fattori: (f64, f64),
     /// Misure del pezzo (o della pagina impaginata) in mm.
@@ -732,8 +760,8 @@ fn componi_immagine(
     // disegna con la stessa funzione che scrive il TIFF che parte.
     let senza_rotolo = |ridotta: image::RgbImage| ImmagineComposta {
         img: match cornice {
-            Some(c) => impagina::RasterComposto::con_cornice(ridotta, dpi, c).su_rotolo(),
-            None => ridotta,
+            Some(c) => Raster::Composto(impagina::RasterComposto::con_cornice(ridotta, dpi, c)),
+            None => Raster::Semplice(ridotta),
         },
         fattori: (sx / dpi_x, sy / dpi_y),
         mm,
@@ -747,7 +775,6 @@ fn componi_immagine(
     match impagina::componi_raster(ridotta, dpi, imp, cornice) {
         // Pixel a DPI diversi su x e y: le proporzioni di stampa le dà `fattori`.
         Ok(c) => ImmagineComposta {
-            img: c.su_rotolo(),
             fattori: (1.0 / c.dpi.0, 1.0 / c.dpi.1),
             mm: (
                 c.larghezza_px as f64 * 25.4 / c.dpi.0,
@@ -756,6 +783,7 @@ fn componi_immagine(
             scala: (sx, sy),
             impaginata: true,
             ruotata: c.ruotata,
+            img: Raster::Composto(c),
         },
         Err(ridotta) => senza_rotolo(ridotta),
     }
@@ -1463,13 +1491,51 @@ mod test {
             uv: Rect::from_min_max(Pos2::new(0.405, 0.0), Pos2::new(0.595, 1.0)),
             px: [400, 1000],
         };
-        let d = dettaglio_raster(&img, g);
+        let d = dettaglio_raster(&Raster::Semplice(img), g);
         assert_eq!(d.regione.px, [20, 50]);
         assert_eq!(d.immagine.size, [20, 50]);
         assert!((d.regione.uv.min.x - 0.40).abs() < 1e-6);
         assert!((d.regione.uv.max.x - 0.60).abs() < 1e-6);
         let px = |x: usize| d.immagine.pixels[25 * 20 + x].r();
         assert_eq!((px(0), px(9), px(10), px(19)), (0, 0, 255, 255));
+    }
+
+    /// Il ritaglio composto riga per riga è uguale alla stessa zona della
+    /// pagina composta intera (impaginata sul rotolo, con la cornice).
+    #[test]
+    fn ritaglio_composto_uguale_alla_pagina_intera() {
+        let mut img = image::RgbImage::from_pixel(300, 200, image::Rgb([255, 255, 255]));
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+        }
+        let imp = Impaginazione {
+            allineamento: Allineamento::Destra,
+            rotolo_mm: 200.0,
+            margine_mm: 5.0,
+        };
+        let lav = Lavorazione {
+            cornice: Some(lavorazione::Cornice::default()),
+            ..Lavorazione::default()
+        };
+        for imp in [None, Some(&imp)] {
+            let c = componi_immagine(
+                image::DynamicImage::ImageRgb8(img.clone()),
+                (300, 200),
+                (150.0, 150.0),
+                &lav,
+                imp,
+            );
+            assert!(matches!(c.img, Raster::Composto(_)));
+            let (l, a) = c.img.dimensioni();
+            let (x, y, rl, ra) = (l / 3, a / 4, l / 2, a / 2);
+            let ritaglio = c.img.ritaglio(x, y, rl, ra);
+            let intera = c.img.intera();
+            assert_eq!((intera.width(), intera.height()), (l, a));
+            assert_eq!(
+                ritaglio,
+                image::imageops::crop_imm(&intera, x, y, rl, ra).to_image()
+            );
+        }
     }
 
     /// Dal thread arriva il dettaglio dell'immagine composta come parte: con la

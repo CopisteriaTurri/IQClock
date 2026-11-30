@@ -19,7 +19,9 @@ const PASSO: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vista {
-    /// Parte visibile della scena; `None` = «Adatta», tutta la scena.
+    /// Parte visibile della scena, in frazioni della scena (da 0 a 1): così
+    /// zoom e posizione restano se la finestra cambia misura. `None` =
+    /// «Adatta», tutta la scena.
     rettangolo: Option<Rect>,
     /// Documento e modo (rotolo o foglio) per cui vale: cambiandoli si torna
     /// ad «Adatta», perché la scena è un'altra.
@@ -60,11 +62,7 @@ impl Vista {
         }
         let scena = Rect::from_min_size(Pos2::ZERO, spazio.size());
         let zoom_max = self.zoom_max();
-        // Ingrandita, la vista resta quella scelta anche se la finestra cambia;
-        // ad «Adatta» segue la finestra.
-        let mut r = self
-            .rettangolo
-            .map_or(scena, |r| limita(r, scena, zoom_max).unwrap_or(scena));
+        let mut r = self.in_scena(scena, zoom_max).unwrap_or(scena);
         let mut figlio = ui.new_child(egui::UiBuilder::new().max_rect(spazio));
         let risposta = egui::Scene::new()
             .zoom_range(1.0..=zoom_max)
@@ -79,7 +77,7 @@ impl Vista {
         self.rettangolo = if risposta.double_clicked() {
             None
         } else {
-            limita(r, scena, zoom_max)
+            limita(r, scena, zoom_max).map(|r| frazioni(r, scena))
         };
         if self.rettangolo.is_some() && risposta.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -93,7 +91,7 @@ impl Vista {
     /// propria: la scena si disegna su un livello sopra l'anteprima e li
     /// coprirebbe.
     fn pulsanti(&mut self, ui: &egui::Ui, spazio: Rect, scena: Rect, zoom_max: f32) {
-        let zoom = self.rettangolo.map_or(1.0, |r| scena.width() / r.width());
+        let zoom = self.rettangolo.map_or(1.0, |r| 1.0 / r.width());
         egui::Area::new(egui::Id::unique("zoom_anteprima"))
             .order(egui::Order::Middle)
             .pivot(Align2::RIGHT_TOP)
@@ -135,15 +133,36 @@ impl Vista {
             });
     }
 
+    /// La vista nella scena di adesso: ingrandita, resta allo stesso zoom e
+    /// sullo stesso punto anche se la finestra cambia; ad «Adatta» (`None`)
+    /// segue la finestra.
+    fn in_scena(&self, scena: Rect, zoom_max: f32) -> Option<Rect> {
+        let f = self.rettangolo?;
+        let r = Rect::from_min_max(
+            scena.min + f.min.to_vec2() * scena.size(),
+            scena.min + f.max.to_vec2() * scena.size(),
+        );
+        limita(r, scena, zoom_max)
+    }
+
     /// Ingrandisce (fattore > 1) o riduce attorno al centro della vista.
     fn ingrandisci(&mut self, scena: Rect, fattore: f32, zoom_max: f32) {
-        let r = self.rettangolo.unwrap_or(scena);
+        let r = self.in_scena(scena, zoom_max).unwrap_or(scena);
         self.rettangolo = limita(
             Rect::from_center_size(r.center(), r.size() / fattore),
             scena,
             zoom_max,
-        );
+        )
+        .map(|r| frazioni(r, scena));
     }
+}
+
+/// `r` in frazioni della scena.
+fn frazioni(r: Rect, scena: Rect) -> Rect {
+    Rect::from_min_max(
+        ((r.min - scena.min) / scena.size()).to_pos2(),
+        ((r.max - scena.min) / scena.size()).to_pos2(),
+    )
 }
 
 /// Riporta la vista `r` dentro la scena e nello zoom consentito (da 1 a
@@ -238,11 +257,22 @@ mod test {
     fn pulsanti_ingrandiscono_attorno_al_centro_e_tornano_ad_adatta() {
         let mut v = Vista::default();
         v.ingrandisci(scena(), PASSO, 8.0);
-        let r = v.rettangolo.unwrap();
+        let r = v.in_scena(scena(), 8.0).unwrap();
         assert!((scena().width() / r.width() - PASSO).abs() < 1e-3);
         assert!((r.center() - scena().center()).length() < 1e-3);
         v.ingrandisci(scena(), 1.0 / PASSO, 8.0);
         assert_eq!(v.rettangolo, None);
+    }
+
+    #[test]
+    fn la_finestra_che_cambia_non_toglie_lo_zoom() {
+        let mut v = Vista::default();
+        v.ingrandisci(scena(), 2.0, 8.0);
+        // Scena dimezzata in larghezza e più alta: stesso zoom, stesso punto.
+        let nuova = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 700.0));
+        let r = v.in_scena(nuova, 8.0).unwrap();
+        assert!((nuova.width() / r.width() - 2.0).abs() < 1e-3);
+        assert!((r.center() - nuova.center()).length() < 1e-3);
     }
 
     #[test]
