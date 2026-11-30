@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
-use eframe::egui::ColorImage;
+use eframe::egui::{ColorImage, Pos2, Rect};
 use pdfium_render::prelude::*;
 
 use crate::file;
@@ -29,6 +29,11 @@ pub const PAGINE_DPI_MAX: usize = 200;
 const LATO_MIN_MM: f64 = 10.0;
 /// Lato lungo massimo delle immagini di anteprima, in pixel.
 const LATO_MAX: i32 = 1400;
+/// Lato massimo di un dettaglio dello zoom, in pixel.
+pub const LATO_DETTAGLIO_MAX: u32 = 4096;
+/// Lato massimo dell'immagine da cui si ritagliano i dettagli di un file
+/// raster: oltre, allo zoom massimo la differenza non si vede e la memoria sì.
+const LATO_SORGENTE_DETTAGLIO: u32 = 10_000;
 
 /// Una pagina renderizzata con le sue misure (le pagine di un PDF possono
 /// avere formati diversi; per le immagini le misure si conoscono solo se
@@ -59,34 +64,84 @@ struct Richiesta {
     impaginazione: Option<Impaginazione>,
 }
 
+/// Porzione di una pagina da disegnare con più pixel per lo zoom (#53).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Regione {
+    pub pagina: usize,
+    /// Rettangolo sulla pagina dritta (come la miniatura), da 0 a 1.
+    pub uv: Rect,
+    /// Pixel dell'immagine da produrre (larghezza, altezza).
+    pub px: [u32; 2],
+}
+
+/// Dettaglio disegnato: la regione è quella vera, allineata ai pixel della
+/// sorgente, e può differire di poco da quella chiesta.
+pub struct Dettaglio {
+    pub regione: Regione,
+    pub immagine: ColorImage,
+}
+
+enum Lavoro {
+    Pagine(Richiesta),
+    Dettaglio(Richiesta, Regione),
+}
+
+/// Il documento composto per l'ultimo dettaglio chiesto: zoomando arrivano
+/// molte richieste sullo stesso, e comporlo ogni volta sarebbe lento.
+struct SorgenteDettaglio {
+    id: u64,
+    chiave: Chiave,
+    contenuto: Option<Contenuto>,
+}
+
+enum Contenuto {
+    /// Il PDF che parte (composto, o l'originale se non c'è niente da fare).
+    Pdf(Vec<u8>),
+    /// L'immagine composta come parte, in pixel non ancora deformati.
+    Raster(image::RgbImage),
+}
+
 /// Cosa è stato chiesto: impaginazione e lavorazione. Torna con le pagine,
 /// così chi le riceve scarta i risultati di una richiesta ormai superata.
 pub type Chiave = (Option<Impaginazione>, Lavorazione);
 
 pub struct Anteprime {
-    richieste: Sender<Richiesta>,
+    richieste: Sender<Lavoro>,
 }
 
 impl Anteprime {
     /// Avvia il thread. `consegna` riceve l'id del documento, la chiave della
-    /// richiesta e le pagine.
+    /// richiesta e le pagine; `consegna_dettaglio` i dettagli dello zoom.
     /// Restituisce anche l'errore di caricamento di pdfium, se c'è stato.
     pub fn avvia(
         consegna: impl Fn(u64, Chiave, Vec<Pagina>) + Send + 'static,
+        consegna_dettaglio: impl Fn(u64, Chiave, Dettaglio) + Send + 'static,
     ) -> (Self, Option<String>) {
-        let (richieste, rx) = channel::<Richiesta>();
+        let (richieste, rx) = channel::<Lavoro>();
         let (esito_tx, esito_rx) = channel();
         thread::spawn(move || {
             let pdfium = carica_pdfium();
             let _ = esito_tx.send(pdfium.as_ref().err().cloned());
-            while let Ok(prima) = rx.recv() {
+            let mut sorgente: Option<SorgenteDettaglio> = None;
+            while let Ok(primo) = rx.recv() {
                 // Cambiando allineamento o margine arrivano richieste a raffica:
-                // per ogni documento conta solo l'ultima.
+                // per ogni documento conta solo l'ultima, e per ogni pagina
+                // l'ultimo dettaglio.
                 let mut ultime: Vec<Richiesta> = Vec::new();
-                for r in std::iter::once(prima).chain(rx.try_iter()) {
-                    ultime.retain(|u| u.id != r.id);
-                    ultime.push(r);
+                let mut dettagli: Vec<(Richiesta, Regione)> = Vec::new();
+                for lavoro in std::iter::once(primo).chain(rx.try_iter()) {
+                    match lavoro {
+                        Lavoro::Pagine(r) => {
+                            ultime.retain(|u| u.id != r.id);
+                            ultime.push(r);
+                        }
+                        Lavoro::Dettaglio(r, g) => {
+                            dettagli.retain(|(u, v)| u.id != r.id || v.pagina != g.pagina);
+                            dettagli.push((r, g));
+                        }
+                    }
                 }
+                // Le pagine prima: senza miniatura il dettaglio non si mostra.
                 for r in ultime {
                     consegna(
                         r.id,
@@ -99,6 +154,11 @@ impl Anteprime {
                             r.impaginazione.as_ref(),
                         ),
                     );
+                }
+                for (r, g) in dettagli {
+                    if let Some(d) = dettaglio(&pdfium, &mut sorgente, &r, g) {
+                        consegna_dettaglio(r.id, (r.impaginazione, r.lavorazione), d);
+                    }
                 }
             }
         });
@@ -118,13 +178,189 @@ impl Anteprime {
         lavorazione: Lavorazione,
         impaginazione: Option<Impaginazione>,
     ) {
-        let _ = self.richieste.send(Richiesta {
+        let _ = self.richieste.send(Lavoro::Pagine(Richiesta {
             id,
             percorso,
             formato,
             lavorazione,
             impaginazione,
+        }));
+    }
+
+    /// Dettaglio di una pagina per lo zoom, dallo stesso file composto
+    /// dell'anteprima: quello che si vede ingrandito è quello che parte.
+    pub fn dettaglio(
+        &self,
+        id: u64,
+        percorso: PathBuf,
+        formato: Formato,
+        (impaginazione, lavorazione): Chiave,
+        regione: Regione,
+    ) {
+        let _ = self.richieste.send(Lavoro::Dettaglio(
+            Richiesta {
+                id,
+                percorso,
+                formato,
+                lavorazione,
+                impaginazione,
+            },
+            regione,
+        ));
+    }
+}
+
+/// Disegna la regione chiesta, componendo il documento se non è già quello
+/// in `sorgente`. `None` se il documento non si legge o non ha anteprima.
+fn dettaglio(
+    pdfium: &Result<Pdfium, String>,
+    sorgente: &mut Option<SorgenteDettaglio>,
+    r: &Richiesta,
+    g: Regione,
+) -> Option<Dettaglio> {
+    let chiave = (r.impaginazione, r.lavorazione);
+    if !sorgente
+        .as_ref()
+        .is_some_and(|s| s.id == r.id && s.chiave == chiave)
+    {
+        // Il vecchio si libera prima di comporre il nuovo: possono essere
+        // centinaia di MB.
+        *sorgente = None;
+        *sorgente = Some(SorgenteDettaglio {
+            id: r.id,
+            chiave,
+            contenuto: contenuto_dettaglio(r),
         });
+    }
+    let g = Regione {
+        uv: g
+            .uv
+            .intersect(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))),
+        px: [
+            g.px[0].clamp(1, LATO_DETTAGLIO_MAX),
+            g.px[1].clamp(1, LATO_DETTAGLIO_MAX),
+        ],
+        ..g
+    };
+    if !g.uv.is_positive() {
+        return None;
+    }
+    match sorgente.as_ref()?.contenuto.as_ref()? {
+        Contenuto::Pdf(dati) => dettaglio_pdf(pdfium.as_ref().ok()?, dati, g),
+        Contenuto::Raster(img) => (g.pagina == 0).then(|| dettaglio_raster(img, g)),
+    }
+}
+
+fn contenuto_dettaglio(r: &Richiesta) -> Option<Contenuto> {
+    let imp = r.impaginazione.as_ref();
+    match r.formato {
+        Formato::Pdf => {
+            let dati = std::fs::read(&r.percorso).ok()?;
+            if r.lavorazione.nulla() && imp.is_none() {
+                return Some(Contenuto::Pdf(dati));
+            }
+            Some(Contenuto::Pdf(
+                match lavorazione::componi_pdf(&dati, &r.lavorazione, imp).ok()? {
+                    Some(c) => c.dati,
+                    None => dati,
+                },
+            ))
+        }
+        Formato::Jpeg | Formato::Tiff | Formato::Png => {
+            let originale = image::open(&r.percorso).ok()?;
+            let risoluzione = file::risoluzione_immagine(&r.percorso, r.formato);
+            let dimensioni = (originale.width(), originale.height());
+            let ridotta = if dimensioni.0.max(dimensioni.1) > LATO_SORGENTE_DETTAGLIO {
+                originale.thumbnail(LATO_SORGENTE_DETTAGLIO, LATO_SORGENTE_DETTAGLIO)
+            } else {
+                originale
+            };
+            let c = componi_immagine(
+                ridotta,
+                dimensioni,
+                (risoluzione.x, risoluzione.y),
+                &r.lavorazione,
+                imp,
+            );
+            Some(Contenuto::Raster(c.img))
+        }
+        Formato::PostScript | Formato::Hpgl2 => None,
+    }
+}
+
+/// Disegna solo la regione della pagina: la bitmap è grande quanto il
+/// dettaglio e la pagina intera, a quella risoluzione, ci passa sotto spostata.
+fn dettaglio_pdf(pdfium: &Pdfium, dati: &[u8], g: Regione) -> Option<Dettaglio> {
+    let doc = pdfium.load_pdf_from_byte_slice(dati, None).ok()?;
+    let pagina = doc.pages().get(g.pagina.try_into().ok()?).ok()?;
+    let intera = (
+        (g.px[0] as f32 / g.uv.width()).round(),
+        (g.px[1] as f32 / g.uv.height()).round(),
+    );
+    if intera.0 > i32::MAX as f32 / 2.0 || intera.1 > i32::MAX as f32 / 2.0 {
+        return None;
+    }
+    let origine = (
+        (g.uv.min.x * intera.0).round(),
+        (g.uv.min.y * intera.1).round(),
+    );
+    let mut bitmap =
+        PdfBitmap::empty(g.px[0] as i32, g.px[1] as i32, PdfBitmapFormat::BGRA).ok()?;
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(intera.0 as i32, intera.1 as i32)
+        .set_origin(-(origine.0 as i32), -(origine.1 as i32));
+    pagina
+        .render_into_bitmap_with_config(&mut bitmap, &config)
+        .ok()?;
+    let rgba = bitmap.as_image().ok()?.to_rgba8();
+    let uv = Rect::from_min_size(
+        Pos2::new(origine.0 / intera.0, origine.1 / intera.1),
+        eframe::egui::Vec2::new(g.px[0] as f32 / intera.0, g.px[1] as f32 / intera.1),
+    );
+    Some(Dettaglio {
+        regione: Regione { uv, ..g },
+        immagine: ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            &rgba,
+        ),
+    })
+}
+
+/// Ritaglia la regione dai pixel composti, allargata ai pixel interi, e la
+/// porta ai pixel chiesti (con le proporzioni della regione sulla pagina).
+fn dettaglio_raster(img: &image::RgbImage, g: Regione) -> Dettaglio {
+    let (l, a) = (img.width() as f32, img.height() as f32);
+    let x0 = (g.uv.min.x * l).floor().clamp(0.0, l - 1.0);
+    let y0 = (g.uv.min.y * a).floor().clamp(0.0, a - 1.0);
+    let x1 = (g.uv.max.x * l).ceil().clamp(x0 + 1.0, l);
+    let y1 = (g.uv.max.y * a).ceil().clamp(y0 + 1.0, a);
+    let ritaglio = image::imageops::crop_imm(
+        img,
+        x0 as u32,
+        y0 as u32,
+        (x1 - x0) as u32,
+        (y1 - y0) as u32,
+    )
+    .to_image();
+    // Più pixel di quelli che ci sono non servono: si ingrandisce la texture.
+    let px = [
+        g.px[0].min(ritaglio.width()).max(1),
+        g.px[1].min(ritaglio.height()).max(1),
+    ];
+    let filtro = image::imageops::FilterType::Triangle;
+    let rgba =
+        image::DynamicImage::ImageRgb8(image::imageops::resize(&ritaglio, px[0], px[1], filtro))
+            .to_rgba8();
+    Dettaglio {
+        regione: Regione {
+            uv: Rect::from_min_max(Pos2::new(x0 / l, y0 / a), Pos2::new(x1 / l, y1 / a)),
+            px,
+            ..g
+        },
+        immagine: ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            &rgba,
+        ),
     }
 }
 
@@ -417,79 +653,111 @@ fn immagine(
     imp: Option<&Impaginazione>,
 ) -> Option<Pagina> {
     let originale = image::open(percorso).ok()?;
-    let ridotta = originale.thumbnail(LATO_MAX as u32, LATO_MAX as u32);
-    let colori = |img: &image::RgbaImage| {
-        ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img)
-    };
     let risoluzione = file::risoluzione_immagine(percorso, formato);
-    let (dpi_x, dpi_y) = (risoluzione.x, risoluzione.y);
+    let dimensioni = (originale.width(), originale.height());
+    let ridotta = originale.thumbnail(LATO_MAX as u32, LATO_MAX as u32);
+    drop(originale);
+    let c = componi_immagine(
+        ridotta,
+        dimensioni,
+        (risoluzione.x, risoluzione.y),
+        lav,
+        imp,
+    );
+    let (sx, sy) = c.scala;
+    // I DPI effettivi sono quelli del file divisi per la scala (la pagina non
+    // viene ricampionata).
+    let dpi_min = Some((risoluzione.x / sx).min(risoluzione.y / sy));
+    let mut img = deforma(c.img, c.fattori.0, c.fattori.1);
+    if c.impaginata {
+        img = image::DynamicImage::ImageRgb8(img)
+            .thumbnail(LATO_MAX as u32, LATO_MAX as u32)
+            .to_rgb8();
+    }
+    let rgba = image::DynamicImage::ImageRgb8(img).to_rgba8();
+    Some(Pagina {
+        immagine: ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            &rgba,
+        ),
+        mm: Some(c.mm),
+        impaginata: c.impaginata,
+        ruotata: c.ruotata,
+        dpi_min,
+        dpi_presunti: risoluzione.presunta,
+        dpi_parziale: false,
+    })
+}
+
+/// Un'immagine composta come parte (scala, cornice, impaginazione), in pixel
+/// non ancora portati alle proporzioni di stampa.
+struct ImmagineComposta {
+    img: image::RgbImage,
+    /// mm per pixel su x e y a meno di una costante: vedi [`deforma`].
+    fattori: (f64, f64),
+    /// Misure del pezzo (o della pagina impaginata) in mm.
+    mm: (f64, f64),
+    /// Fattori di scala della lavorazione.
+    scala: (f64, f64),
+    impaginata: bool,
+    ruotata: bool,
+}
+
+/// Compone `ridotta` (l'immagine del file, eventualmente rimpicciolita da
+/// `dimensioni` pixel originali) come la compone la stampa: la stessa funzione
+/// serve alla miniatura e al dettaglio dello zoom.
+fn componi_immagine(
+    ridotta: image::DynamicImage,
+    dimensioni: (u32, u32),
+    (dpi_x, dpi_y): (f64, f64),
+    lav: &Lavorazione,
+    imp: Option<&Impaginazione>,
+) -> ImmagineComposta {
     let (larghezza, altezza) = (
-        originale.width() as f64 * 25.4 / dpi_x,
-        originale.height() as f64 * 25.4 / dpi_y,
+        dimensioni.0 as f64 * 25.4 / dpi_x,
+        dimensioni.1 as f64 * 25.4 / dpi_y,
     );
     let (sx, sy) = lav.fattori(larghezza, altezza);
     // La cornice fa parte del pezzo: la misura cresce come quella che parte.
     let cornice = lav.cornice.as_ref();
     let ingombro = cornice.map_or(0.0, |c| 2.0 * c.ingombro_mm());
-    let mm = Some((larghezza * sx + ingombro, altezza * sy + ingombro));
-    // DPI della miniatura: quelli del file, scalati come i pixel e dalla scala.
+    let mm = (larghezza * sx + ingombro, altezza * sy + ingombro);
+    // DPI dei pixel usati: quelli del file, scalati come i pixel e dalla scala.
     let dpi = (
-        dpi_x * ridotta.width() as f64 / originale.width() as f64 / sx,
-        dpi_y * ridotta.height() as f64 / originale.height() as f64 / sy,
+        dpi_x * ridotta.width() as f64 / dimensioni.0 as f64 / sx,
+        dpi_y * ridotta.height() as f64 / dimensioni.1 as f64 / sy,
     );
-    // I DPI effettivi sono quelli del file divisi per la scala (la pagina non
-    // viene ricampionata).
-    let dpi_min = Some((dpi_x / sx).min(dpi_y / sy));
     let ridotta = png::su_bianco(ridotta);
     // Senza impaginazione il pezzo esce della sua misura: con la cornice la si
     // disegna con la stessa funzione che scrive il TIFF che parte.
-    let senza_rotolo = |ridotta: image::RgbImage| -> image::RgbImage {
-        let img = match cornice {
+    let senza_rotolo = |ridotta: image::RgbImage| ImmagineComposta {
+        img: match cornice {
             Some(c) => impagina::RasterComposto::con_cornice(ridotta, dpi, c).su_rotolo(),
             None => ridotta,
-        };
-        deforma(img, sx / dpi_x, sy / dpi_y)
+        },
+        fattori: (sx / dpi_x, sy / dpi_y),
+        mm,
+        scala: (sx, sy),
+        impaginata: false,
+        ruotata: false,
     };
     let Some(imp) = imp else {
-        return Some(Pagina {
-            immagine: colori(&image::DynamicImage::ImageRgb8(senza_rotolo(ridotta)).to_rgba8()),
-            mm,
-            impaginata: false,
-            ruotata: false,
-            dpi_min,
-            dpi_presunti: risoluzione.presunta,
-            dpi_parziale: false,
-        });
+        return senza_rotolo(ridotta);
     };
     match impagina::componi_raster(ridotta, dpi, imp, cornice) {
-        Ok(c) => {
-            let mm = (
+        // Pixel a DPI diversi su x e y: le proporzioni di stampa le dà `fattori`.
+        Ok(c) => ImmagineComposta {
+            img: c.su_rotolo(),
+            fattori: (1.0 / c.dpi.0, 1.0 / c.dpi.1),
+            mm: (
                 c.larghezza_px as f64 * 25.4 / c.dpi.0,
                 c.altezza_px() as f64 * 25.4 / c.dpi.1,
-            );
-            // Pixel a DPI diversi su x e y: prima le proporzioni di stampa, poi la riduzione.
-            let rotolo = deforma(c.su_rotolo(), 1.0 / c.dpi.0, 1.0 / c.dpi.1);
-            let rotolo =
-                image::DynamicImage::ImageRgb8(rotolo).thumbnail(LATO_MAX as u32, LATO_MAX as u32);
-            Some(Pagina {
-                immagine: colori(&rotolo.to_rgba8()),
-                mm: Some(mm),
-                impaginata: true,
-                ruotata: c.ruotata,
-                dpi_min,
-                dpi_presunti: risoluzione.presunta,
-                dpi_parziale: false,
-            })
-        }
-        Err(ridotta) => Some(Pagina {
-            immagine: colori(&image::DynamicImage::ImageRgb8(senza_rotolo(ridotta)).to_rgba8()),
-            mm,
-            impaginata: false,
-            ruotata: false,
-            dpi_min,
-            dpi_presunti: risoluzione.presunta,
-            dpi_parziale: false,
-        }),
+            ),
+            scala: (sx, sy),
+            impaginata: true,
+            ruotata: c.ruotata,
+        },
+        Err(ridotta) => senza_rotolo(ridotta),
     }
 }
 
@@ -1102,15 +1370,145 @@ mod test {
     fn il_thread_consegna_le_immagini() {
         let png = png_valido(60, 40);
         let (tx, rx) = std::sync::mpsc::channel();
-        let (anteprime, _) = Anteprime::avvia(move |id, _, pagine| {
-            let _ = tx.send((id, pagine.len()));
-        });
+        let (anteprime, _) = Anteprime::avvia(
+            move |id, _, pagine| {
+                let _ = tx.send((id, pagine.len()));
+            },
+            |_, _, _| {},
+        );
         anteprime.richiedi(7, png.clone(), Formato::Png, Lavorazione::default(), None);
         let (id, n) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("consegna anteprima");
         std::fs::remove_file(&png).unwrap();
         assert_eq!((id, n), (7, 1));
+    }
+
+    /// Il dettaglio di un PDF è la stessa pagina disegnata intera alla stessa
+    /// risoluzione, ritagliata: niente spostamenti né scale diverse.
+    #[test]
+    fn dettaglio_pdf_coincide_con_la_pagina_intera() {
+        let Some(pdfium) = pdfium_o_salta() else {
+            return;
+        };
+        // Rettangolo grigio non centrato, così uno spostamento si vedrebbe.
+        let pdf = pdf_con_raster(4, 4, "200 0 0 300 100 400", 0);
+        let dati = std::fs::read(&pdf).unwrap();
+        std::fs::remove_file(&pdf).unwrap();
+        let (fl, fa) = (1190, 1684);
+        let intera = pdfium
+            .load_pdf_from_byte_slice(&dati, None)
+            .unwrap()
+            .pages()
+            .get(0)
+            .unwrap()
+            .render_with_config(&PdfRenderConfig::new().set_fixed_size(fl, fa))
+            .unwrap()
+            .as_image()
+            .unwrap()
+            .to_rgba8();
+        let (x0, y0, l, a) = (119u32, 337u32, 595u32, 674u32);
+        let uv = Rect::from_min_size(
+            Pos2::new(x0 as f32 / fl as f32, y0 as f32 / fa as f32),
+            eframe::egui::Vec2::new(l as f32 / fl as f32, a as f32 / fa as f32),
+        );
+        let g = Regione {
+            pagina: 0,
+            uv,
+            px: [l, a],
+        };
+        let d = dettaglio_pdf(&pdfium, &dati, g).unwrap();
+        assert_eq!(d.immagine.size, [l as usize, a as usize]);
+        assert!((d.regione.uv.min - uv.min).length() < 1e-4);
+        let atteso = image::imageops::crop_imm(&intera, x0, y0, l, a).to_image();
+        let diverso = d
+            .immagine
+            .pixels
+            .iter()
+            .zip(atteso.pixels())
+            .filter(|(c, p)| (c.r() as i32 - p.0[0] as i32).abs() > 8)
+            .count();
+        assert!(
+            diverso < (l + a) as usize,
+            "{diverso} pixel diversi su {}",
+            l * a
+        );
+        // Il bordo sinistro del rettangolo grigio (x 100 pt = 200 px; in
+        // verticale da 142 a 442 pt dall'alto) cade nel dettaglio.
+        let px = |x: u32, y: u32| d.immagine.pixels[(y * l + x) as usize].r();
+        assert!(
+            px(200 - x0 - 6, 600 - y0) > 240,
+            "bianco a sinistra del bordo"
+        );
+        assert!(
+            px(200 - x0 + 6, 600 - y0) < 160,
+            "grigio a destra del bordo"
+        );
+        // Pagina inesistente: niente dettaglio.
+        assert!(dettaglio_pdf(&pdfium, &dati, Regione { pagina: 3, ..g }).is_none());
+    }
+
+    /// Il dettaglio di un'immagine si allarga ai pixel interi e non ne inventa:
+    /// la regione restituita dice cosa contiene davvero.
+    #[test]
+    fn dettaglio_raster_ritaglia_ai_pixel_interi() {
+        let mut img = image::RgbImage::from_pixel(100, 50, image::Rgb([255, 255, 255]));
+        for y in 0..50 {
+            for x in 0..50 {
+                img.put_pixel(x, y, image::Rgb([0, 0, 0]));
+            }
+        }
+        let g = Regione {
+            pagina: 0,
+            uv: Rect::from_min_max(Pos2::new(0.405, 0.0), Pos2::new(0.595, 1.0)),
+            px: [400, 1000],
+        };
+        let d = dettaglio_raster(&img, g);
+        assert_eq!(d.regione.px, [20, 50]);
+        assert_eq!(d.immagine.size, [20, 50]);
+        assert!((d.regione.uv.min.x - 0.40).abs() < 1e-6);
+        assert!((d.regione.uv.max.x - 0.60).abs() < 1e-6);
+        let px = |x: usize| d.immagine.pixels[25 * 20 + x].r();
+        assert_eq!((px(0), px(9), px(10), px(19)), (0, 0, 255, 255));
+    }
+
+    /// Dal thread arriva il dettaglio dell'immagine composta come parte: con la
+    /// cornice di taglio, la linea c'è (nella miniatura un pezzo così grande
+    /// la perderebbe).
+    #[test]
+    fn il_thread_consegna_il_dettaglio_con_la_cornice() {
+        let png = file_temp(".png");
+        image::RgbImage::from_pixel(3000, 2000, image::Rgb([255, 255, 255]))
+            .save(&png)
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (anteprime, _) = Anteprime::avvia(
+            |_, _, _| {},
+            move |id, _, d| {
+                let _ = tx.send((id, d));
+            },
+        );
+        let lav = Lavorazione {
+            cornice: Some(lavorazione::Cornice::default()),
+            ..Lavorazione::default()
+        };
+        // Angolo in alto a sinistra, dove passa la cornice.
+        let g = Regione {
+            pagina: 0,
+            uv: Rect::from_min_max(Pos2::ZERO, Pos2::new(0.05, 0.05)),
+            px: [600, 600],
+        };
+        anteprime.dettaglio(9, png.clone(), Formato::Png, (None, lav), g);
+        let (id, d) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("consegna dettaglio");
+        std::fs::remove_file(&png).unwrap();
+        assert_eq!(id, 9);
+        assert_eq!(d.regione.pagina, 0);
+        let scuri = d.immagine.pixels.iter().filter(|c| c.r() < 128).count();
+        assert!(scuri > 0, "la linea di taglio non c'è nel dettaglio");
+        // E non è tutto scuro: il pezzo è bianco.
+        assert!(scuri < d.immagine.pixels.len() / 2);
     }
 
     /// L'anteprima di un PDF impaginato è il file che parte: pagina larga

@@ -165,6 +165,33 @@ fn limita(r: Rect, scena: Rect, zoom_max: f32) -> Option<Rect> {
     Some(Rect::from_min_size(angolo.to_pos2(), dim))
 }
 
+/// Da un rettangolo sullo schermo, dentro la `pagina` disegnata, alle
+/// coordinate da 0 a 1 della pagina dritta. Con `ruotata` la pagina è girata di
+/// 90° in senso orario (vedi `disegna_texture` in `gui.rs`): il punto (u, v)
+/// della pagina dritta va sullo schermo in (1 − v, u).
+pub fn schermo_a_uv(r: Rect, pagina: Rect, ruotata: bool) -> Rect {
+    let norm = |p: Pos2| ((p - pagina.min) / pagina.size()).to_pos2();
+    let (a, b) = (norm(r.min), norm(r.max));
+    if ruotata {
+        Rect::from_two_pos(Pos2::new(a.y, 1.0 - a.x), Pos2::new(b.y, 1.0 - b.x))
+    } else {
+        Rect::from_min_max(a, b)
+    }
+}
+
+/// Inverso di [`schermo_a_uv`].
+pub fn uv_a_schermo(uv: Rect, pagina: Rect, ruotata: bool) -> Rect {
+    let schermo = |p: Pos2| pagina.min + p.to_vec2() * pagina.size();
+    if ruotata {
+        Rect::from_two_pos(
+            schermo(Pos2::new(1.0 - uv.min.y, uv.min.x)),
+            schermo(Pos2::new(1.0 - uv.max.y, uv.max.x)),
+        )
+    } else {
+        Rect::from_min_max(schermo(uv.min), schermo(uv.max))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -242,5 +269,36 @@ mod test {
         v.ingrandisci(scena(), PASSO, 8.0);
         v.per((2, true));
         assert_eq!(v.rettangolo, None);
+    }
+
+    #[test]
+    fn uv_della_pagina_dritta_e_ruotata() {
+        let pagina = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(200.0, 400.0));
+        // Quarto in alto a sinistra della pagina dritta.
+        let r = Rect::from_min_size(pagina.min, Vec2::new(100.0, 200.0));
+        let uv = schermo_a_uv(r, pagina, false);
+        assert!(vicini(
+            uv,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 0.5))
+        ));
+        // Girata in senso orario, l'angolo in alto a sinistra della pagina
+        // dritta finisce in alto a destra sullo schermo, e il quarto in alto
+        // a sinistra dello schermo viene dal quarto in basso a sinistra.
+        let uv = schermo_a_uv(r, pagina, true);
+        assert!(vicini(
+            uv,
+            Rect::from_min_max(Pos2::new(0.0, 0.5), Pos2::new(0.5, 1.0))
+        ));
+        let alto_destra = Rect::from_min_size(Pos2::new(200.0, 50.0), Vec2::new(100.0, 200.0));
+        assert!(vicini(
+            schermo_a_uv(alto_destra, pagina, true),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 0.5))
+        ));
+        // Andata e ritorno, con una regione qualunque.
+        let r = Rect::from_min_max(Pos2::new(130.0, 70.0), Pos2::new(210.0, 333.0));
+        for ruotata in [false, true] {
+            let ritorno = uv_a_schermo(schermo_a_uv(r, pagina, ruotata), pagina, ruotata);
+            assert!(vicini(ritorno, r), "ruotata = {ruotata}: {ritorno:?}");
+        }
     }
 }

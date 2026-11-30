@@ -12,7 +12,9 @@ use eframe::egui::{
     Sense, Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, Vec2,
 };
 
-use crate::anteprima::{Anteprime, Chiave, PAGINE_DPI_MAX, PAGINE_MAX, Pagina};
+use crate::anteprima::{
+    Anteprime, Chiave, Dettaglio, LATO_DETTAGLIO_MAX, PAGINE_DPI_MAX, PAGINE_MAX, Pagina, Regione,
+};
 use crate::config::Config;
 use crate::file::{self, InfoFile};
 use crate::foglio::{self, Foglio, SceltaFoglio};
@@ -23,7 +25,7 @@ use crate::pjl::{self, Formato, OpzioniJob, Sorgente};
 use crate::rotazione::{self, TOLLERANZA_MM};
 use crate::stampante;
 use crate::stato::{self, Cartuccia, StatoStampante};
-use crate::vista::Vista;
+use crate::vista::{self, Vista};
 
 const BLU_HP: Color32 = Color32::from_rgb(0x00, 0x7D, 0xBA);
 const ARANCIO: Color32 = Color32::from_rgb(0xC0, 0x60, 0x00);
@@ -195,7 +197,18 @@ struct PaginaMostrata {
     impaginata: bool,
     /// Ruotata di 90° da IQClock per impaginarla sul rotolo.
     ruotata: bool,
+    /// Porzione disegnata con più pixel per lo zoom (#53).
+    dettaglio: Option<DettaglioMostrato>,
 }
+
+struct DettaglioMostrato {
+    regione: Regione,
+    tex: TextureHandle,
+}
+
+/// Quanto la vista deve restare ferma prima di chiedere un dettaglio: durante
+/// la rotellina le richieste sarebbero tutte superate.
+const ATTESA_DETTAGLIO: std::time::Duration = std::time::Duration::from_millis(200);
 
 impl Documento {
     fn adattabile_al_foglio(&self) -> bool {
@@ -309,6 +322,7 @@ enum Evento {
     Finito(u64, Result<(), String>),
     Stato(Result<StatoStampante, String>),
     Pagine(u64, Chiave, Vec<Pagina>),
+    Dettaglio(u64, Chiave, Dettaglio),
 }
 
 /// Finestra di attesa del foglio dopo un job su foglio singolo.
@@ -362,6 +376,11 @@ pub struct App {
     cache_nesting: Option<CacheNesting>,
     /// Zoom e spostamento dell'anteprima del documento selezionato.
     vista: Vista,
+    /// Dettagli che lo zoom vorrebbe (documento, chiave, regioni) e da quando:
+    /// si chiedono quando la vista sta ferma.
+    dettagli_voluti: Option<(u64, Chiave, Vec<Regione>, std::time::Instant)>,
+    /// Ultimi dettagli chiesti, per non chiederli di nuovo.
+    dettagli_chiesti: Option<(u64, Chiave, Vec<Regione>)>,
     ultimo_controllo_file: std::time::Instant,
     extra_pjl: String,
     larghezza_rotolo: f64,
@@ -397,16 +416,25 @@ impl App {
         configura_stile(&cc.egui_ctx);
         let (tx, rx) = channel();
         let (tx_pagine, ctx_pagine) = (tx.clone(), cc.egui_ctx.clone());
-        let (anteprime, errore_pdfium) = Anteprime::avvia(move |id, chiave, pagine| {
-            let _ = tx_pagine.send(Evento::Pagine(id, chiave, pagine));
-            ctx_pagine.request_repaint();
-        });
+        let (tx_dettaglio, ctx_dettaglio) = (tx.clone(), cc.egui_ctx.clone());
+        let (anteprime, errore_pdfium) = Anteprime::avvia(
+            move |id, chiave, pagine| {
+                let _ = tx_pagine.send(Evento::Pagine(id, chiave, pagine));
+                ctx_pagine.request_repaint();
+            },
+            move |id, chiave, dettaglio| {
+                let _ = tx_dettaglio.send(Evento::Dettaglio(id, chiave, dettaglio));
+                ctx_dettaglio.request_repaint();
+            },
+        );
         let mut app = Self {
             larghezza_rotolo: config.larghezza_rotolo_mm,
             nesting: config.nesting,
             nesting_ruota: config.nesting_ruota,
             cache_nesting: None,
             vista: Vista::default(),
+            dettagli_voluti: None,
+            dettagli_chiesti: None,
             ultimo_controllo_file: std::time::Instant::now(),
             allineamento: Allineamento::Sinistra,
             rotolo_confermato: None,
@@ -963,9 +991,29 @@ impl App {
                                     mm: p.mm,
                                     impaginata: p.impaginata,
                                     ruotata: p.ruotata,
+                                    dettaglio: None,
                                 }
                             })
                             .collect();
+                    }
+                }
+                Evento::Dettaglio(id, chiave, dettaglio) => {
+                    let n = dettaglio.regione.pagina;
+                    if let Some(p) = self
+                        .documenti
+                        .iter_mut()
+                        .find(|d| d.id == id && d.anteprima == chiave)
+                        .and_then(|d| d.pagine.get_mut(n))
+                    {
+                        let tex = ctx.load_texture(
+                            format!("{id}-{n}-dettaglio"),
+                            dettaglio.immagine,
+                            TextureOptions::LINEAR,
+                        );
+                        p.dettaglio = Some(DettaglioMostrato {
+                            regione: dettaglio.regione,
+                            tex,
+                        });
                     }
                 }
             }
@@ -1719,17 +1767,71 @@ impl App {
         // vista si toglie da `self` per tutta la durata del disegno.
         let mut vista = std::mem::take(&mut self.vista);
         vista.per((d.id, self.su_foglio()));
-        if self.su_foglio() {
-            self.anteprima_foglio(ui, area, d, &mut vista);
+        let voluti = if self.su_foglio() {
+            self.anteprima_foglio(ui, area, d, &mut vista)
         } else {
-            self.anteprima_rotolo(ui, area, d, &mut vista);
-        }
+            self.anteprima_rotolo(ui, area, d, &mut vista)
+        };
+        let id = d.id;
         self.vista = vista;
+        self.chiedi_dettagli(ui.ctx(), id, voluti);
+    }
+
+    /// Chiede i dettagli che lo zoom vuole, quando la vista è ferma da
+    /// [`ATTESA_DETTAGLIO`] e non sono già stati chiesti.
+    fn chiedi_dettagli(&mut self, ctx: &egui::Context, id: u64, voluti: Vec<Regione>) {
+        let Some(d) = self.documenti.iter().find(|d| d.id == id) else {
+            return;
+        };
+        if voluti.is_empty() {
+            self.dettagli_voluti = None;
+            return;
+        }
+        let ora = std::time::Instant::now();
+        let chiave = d.anteprima;
+        let da = match &self.dettagli_voluti {
+            Some((i, c, v, da)) if *i == id && *c == chiave && *v == voluti => *da,
+            _ => {
+                self.dettagli_voluti = Some((id, chiave, voluti, ora));
+                ctx.request_repaint_after(ATTESA_DETTAGLIO);
+                return;
+            }
+        };
+        let passato = ora - da;
+        if passato < ATTESA_DETTAGLIO {
+            ctx.request_repaint_after(ATTESA_DETTAGLIO - passato);
+            return;
+        }
+        if self
+            .dettagli_chiesti
+            .as_ref()
+            .is_some_and(|(i, c, v)| *i == id && *c == chiave && *v == voluti)
+        {
+            return;
+        }
+        for &g in &voluti {
+            self.anteprime
+                .dettaglio(id, d.percorso.clone(), d.info.formato, chiave, g);
+        }
+        self.dettagli_chiesti = Some((id, chiave, voluti));
+        // I dettagli degli altri documenti non si vedono più: è memoria della
+        // scheda video sprecata.
+        for altro in self.documenti.iter_mut().filter(|d| d.id != id) {
+            for p in &mut altro.pagine {
+                p.dettaglio = None;
+            }
+        }
     }
 
     /// Il rotolo occupa la larghezza disponibile; le pagine, ognuna col suo
     /// formato, sono in scala una sotto l'altra.
-    fn anteprima_rotolo(&self, ui: &mut egui::Ui, area: Rect, d: &Documento, vista: &mut Vista) {
+    fn anteprima_rotolo(
+        &self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        d: &Documento,
+        vista: &mut Vista,
+    ) -> Vec<Regione> {
         let margine = 30.0;
         let rotolo_mm = self.rotolo_effettivo();
         let pagine_visibili = d.info.pagine.min(PAGINE_MAX);
@@ -1797,9 +1899,11 @@ impl App {
             area.min,
             Pos2::new(area.right(), area.bottom() - 8.0 - alto_nota),
         );
+        let mut voluti = Vec::new();
         vista.mostra(ui, spazio, |ui, scena| {
-            self.disegna_rotolo(ui, scena, d, &misure, rotolo_mm)
+            self.disegna_rotolo(ui, scena, d, &misure, rotolo_mm, &mut voluti)
         });
+        voluti
     }
 
     /// Rotolo con le pagine una sotto l'altra, dentro `area` (coordinate della
@@ -1811,6 +1915,7 @@ impl App {
         d: &Documento,
         misure: &[(f64, f64, bool)],
         rotolo_mm: f64,
+        voluti: &mut Vec<Regione>,
     ) -> Option<f32> {
         let margine = 30.0;
         let spazio_tra_pagine = 8.0;
@@ -1862,7 +1967,7 @@ impl App {
                 _ => 0.0,
             };
             let r = Rect::from_min_size(Pos2::new(rotolo.left() + margine, y), dim);
-            disegna_pagina(ui, r, d, n, *ruotata);
+            voluti.extend(disegna_pagina(ui, r, d, n, *ruotata));
             if *ruotata || d.pagine.get(n).is_some_and(|p| p.ruotata) {
                 p.text(
                     r.left_top() + Vec2::new(5.0, 4.0),
@@ -1889,7 +1994,13 @@ impl App {
 
     /// Con il foglio singolo l'anteprima disegna i fogli al posto del rotolo:
     /// una pagina per foglio, tagliata sul bordo se non ci entra.
-    fn anteprima_foglio(&self, ui: &mut egui::Ui, area: Rect, d: &Documento, vista: &mut Vista) {
+    fn anteprima_foglio(
+        &self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        d: &Documento,
+        vista: &mut Vista,
+    ) -> Vec<Regione> {
         let foglio = self.foglio;
         let margine = 30.0;
         // Senza pagine renderizzate resta il foglio vuoto: si vede almeno il
@@ -1966,9 +2077,11 @@ impl App {
             area.min,
             Pos2::new(area.right(), area.bottom() - 8.0 - alto_nota),
         );
+        let mut voluti = Vec::new();
         vista.mostra(ui, spazio, |ui, scena| {
-            Self::disegna_fogli(ui, scena, d, foglio, &misure)
+            Self::disegna_fogli(ui, scena, d, foglio, &misure, &mut voluti)
         });
+        voluti
     }
 
     /// Fogli uno sotto l'altro con la loro pagina, dentro `area` (coordinate
@@ -1979,6 +2092,7 @@ impl App {
         d: &Documento,
         foglio: Foglio,
         misure: &[Option<(f64, f64)>],
+        voluti: &mut Vec<Regione>,
     ) -> Option<f32> {
         let margine = 30.0;
         let spazio_tra_fogli = 14.0;
@@ -2014,13 +2128,13 @@ impl App {
                     } else {
                         Vec2::new(*l as f32, *a as f32)
                     } * (scala * rid);
-                    disegna_pagina(
+                    voluti.extend(disegna_pagina(
                         &figlio,
                         Rect::from_center_size(r.center(), dim),
                         d,
                         i,
                         ruotata,
-                    );
+                    ));
                 }
             }
             let p = ui.painter();
@@ -2317,8 +2431,15 @@ fn barra_inchiostro(ui: &mut egui::Ui, c: &Cartuccia) {
 /// Pagina `n` del documento: l'immagine renderizzata se c'è, altrimenti una
 /// pagina bianca con il formato, centrata in `spazio` con le sue proporzioni.
 /// Con `ruotata` la pagina è girata di 90°, come la stampa la stampante.
-fn disegna_pagina(ui: &egui::Ui, spazio: Rect, d: &Documento, n: usize, ruotata: bool) {
-    let tex = d.pagine.get(n).map(|p| &p.tex);
+fn disegna_pagina(
+    ui: &egui::Ui,
+    spazio: Rect,
+    d: &Documento,
+    n: usize,
+    ruotata: bool,
+) -> Option<Regione> {
+    let pagina = d.pagine.get(n);
+    let tex = pagina.map(|p| &p.tex);
     let rapporto = match tex {
         Some(t) => t.aspect_ratio(),
         None => d
@@ -2341,25 +2462,7 @@ fn disegna_pagina(ui: &egui::Ui, spazio: Rect, d: &Documento, n: usize, ruotata:
         Stroke::new(1.0, Color32::from_gray(150)),
         StrokeKind::Inside,
     );
-    if let Some(tex) = tex {
-        if ruotata {
-            // L'immagine si disegna dritta in un rettangolo coi lati scambiati
-            // e si gira di 90° attorno al centro.
-            egui::Image::from_texture(SizedTexture::from_handle(tex))
-                .rotate(std::f32::consts::FRAC_PI_2, Vec2::splat(0.5))
-                .paint_at(
-                    ui,
-                    Rect::from_center_size(r.center(), Vec2::new(r.height(), r.width())),
-                );
-        } else {
-            p.image(
-                tex.id(),
-                r,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-    } else {
+    let Some(pagina) = pagina else {
         p.text(
             r.center(),
             Align2::CENTER_CENTER,
@@ -2367,7 +2470,93 @@ fn disegna_pagina(ui: &egui::Ui, spazio: Rect, d: &Documento, n: usize, ruotata:
             FontId::proportional((r.height() / 6.0).clamp(9.0, 28.0)),
             Color32::from_gray(150),
         );
+        return None;
+    };
+    disegna_texture(ui, &pagina.tex, r, ruotata);
+    // Il dettaglio dello zoom sopra la miniatura, dove c'è: fuori resta la
+    // miniatura, che è la stessa pagina con meno pixel.
+    if let Some(det) = &pagina.dettaglio {
+        disegna_texture(
+            ui,
+            &det.tex,
+            vista::uv_a_schermo(det.regione.uv, r, ruotata),
+            ruotata,
+        );
     }
+    regione_voluta(ui, r, pagina, n, ruotata)
+}
+
+/// Disegna `tex` in `r`; con `ruotata` l'immagine è girata di 90° in senso
+/// orario, come la stampa la stampante.
+fn disegna_texture(ui: &egui::Ui, tex: &TextureHandle, r: Rect, ruotata: bool) {
+    if ruotata {
+        // L'immagine si disegna dritta in un rettangolo coi lati scambiati
+        // e si gira di 90° attorno al centro.
+        egui::Image::from_texture(SizedTexture::from_handle(tex))
+            .rotate(std::f32::consts::FRAC_PI_2, Vec2::splat(0.5))
+            .paint_at(
+                ui,
+                Rect::from_center_size(r.center(), Vec2::new(r.height(), r.width())),
+            );
+    } else {
+        ui.painter().image(
+            tex.id(),
+            r,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Regione della pagina `r` da disegnare con più pixel: quella visibile con
+/// un po' di margine, se a questo zoom la miniatura (e il dettaglio che c'è
+/// già) hanno meno pixel dello schermo. `None` se basta quello che c'è.
+fn regione_voluta(
+    ui: &egui::Ui,
+    r: Rect,
+    pagina: &PaginaMostrata,
+    n: usize,
+    ruotata: bool,
+) -> Option<Regione> {
+    let zoom = ui
+        .ctx()
+        .layer_transform_to_global(ui.layer_id())
+        .map_or(1.0, |t| t.scaling);
+    let px_per_pt = zoom * ui.ctx().pixels_per_point();
+    let visibile = r.intersect(ui.clip_rect());
+    if !visibile.is_positive() {
+        return None;
+    }
+    // Pixel della pagina dritta per punto della scena: la sua larghezza è
+    // l'altezza sullo schermo, se è girata.
+    let lato = if ruotata { r.height() } else { r.width() };
+    let basta = |px: f32, uv: f32| px / (uv * lato) >= px_per_pt * 0.9;
+    if basta(pagina.tex.size()[0] as f32, 1.0) {
+        return None;
+    }
+    if let Some(det) = &pagina.dettaglio
+        && det
+            .regione
+            .uv
+            .contains_rect(vista::schermo_a_uv(visibile, r, ruotata).shrink(1e-4))
+        && basta(det.regione.px[0] as f32, det.regione.uv.width())
+    {
+        return None;
+    }
+    // Un quarto in più per lato: spostandosi di poco il dettaglio basta ancora.
+    let voluta = visibile.expand2(visibile.size() * 0.25).intersect(r);
+    let (l, a) = if ruotata {
+        (voluta.height(), voluta.width())
+    } else {
+        (voluta.width(), voluta.height())
+    };
+    let (l, a) = (l * px_per_pt, a * px_per_pt);
+    let k = (LATO_DETTAGLIO_MAX as f32 / l.max(a)).min(1.0);
+    Some(Regione {
+        pagina: n,
+        uv: vista::schermo_a_uv(voluta, r, ruotata),
+        px: [(l * k).ceil() as u32, (a * k).ceil() as u32],
+    })
 }
 
 impl App {
