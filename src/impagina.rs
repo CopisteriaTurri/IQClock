@@ -352,7 +352,7 @@ impl RasterComposto {
 
     /// Riga `y` larga quanto la pagina, in RGB: bande bianche, contenuto e, se
     /// c'è, la linea nera sul bordo esterno del pezzo.
-    fn riga(&self, y: u32, out: &mut [u8]) {
+    pub fn riga(&self, y: u32, out: &mut [u8]) {
         out.fill(255);
         let ((dx, dy), spessore) = self
             .cornice
