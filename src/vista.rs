@@ -1,0 +1,246 @@
+//! Zoom e spostamento dell'anteprima (#53): rotellina e pulsanti per
+//! ingrandire, trascinamento per spostarsi, doppio clic per tornare ad «Adatta».
+//!
+//! L'anteprima si disegna in una «scena» grande quanto lo spazio che ha a
+//! zoom 1 (tutto il rotolo o tutti i fogli nella finestra); la vista è la parte
+//! della scena che si vede. Lo zoom cambia solo quello che si guarda: il file
+//! che parte verso la stampante non dipende da qui.
+
+use eframe::egui::{self, Align2, Color32, Pos2, Rect, Vec2};
+
+/// Lato di un millimetro di carta, in punti dello schermo, allo zoom massimo:
+/// circa quattro volte la misura reale su uno schermo a 96 DPI, abbastanza per
+/// vedere la cornice di taglio da 0,25 mm e i 3 mm che la separano dal pezzo.
+const PT_PER_MM_MAX: f32 = 16.0;
+/// Zoom massimo se ancora non si sa quanto è grande un mm (primo disegno).
+const ZOOM_MAX_PREDEFINITO: f32 = 8.0;
+/// Fattore di ogni clic su + o −.
+const PASSO: f32 = 1.5;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Vista {
+    /// Parte visibile della scena; `None` = «Adatta», tutta la scena.
+    rettangolo: Option<Rect>,
+    /// Documento e modo (rotolo o foglio) per cui vale: cambiandoli si torna
+    /// ad «Adatta», perché la scena è un'altra.
+    chiave: Option<(u64, bool)>,
+    /// Punti per mm della carta a zoom 1, dall'ultimo disegno: serve a
+    /// calcolare lo zoom massimo.
+    pt_per_mm: Option<f32>,
+}
+
+impl Vista {
+    /// Torna ad «Adatta» se il documento o il modo sono cambiati.
+    pub fn per(&mut self, chiave: (u64, bool)) {
+        if self.chiave != Some(chiave) {
+            *self = Self {
+                chiave: Some(chiave),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn zoom_max(&self) -> f32 {
+        self.pt_per_mm
+            .map_or(ZOOM_MAX_PREDEFINITO, |pt| PT_PER_MM_MAX / pt)
+            .max(1.0)
+    }
+
+    /// Mostra la scena in `spazio` con zoom e spostamento. `disegna` riceve la
+    /// `Ui` della scena e il rettangolo da riempire (in coordinate della scena,
+    /// come se fosse lo spazio a zoom 1) e restituisce i punti per mm della carta.
+    pub fn mostra(
+        &mut self,
+        ui: &mut egui::Ui,
+        spazio: Rect,
+        disegna: impl FnOnce(&mut egui::Ui, Rect) -> Option<f32>,
+    ) {
+        if spazio.width() <= 1.0 || spazio.height() <= 1.0 {
+            return;
+        }
+        let scena = Rect::from_min_size(Pos2::ZERO, spazio.size());
+        let zoom_max = self.zoom_max();
+        // Ingrandita, la vista resta quella scelta anche se la finestra cambia;
+        // ad «Adatta» segue la finestra.
+        let mut r = self
+            .rettangolo
+            .map_or(scena, |r| limita(r, scena, zoom_max).unwrap_or(scena));
+        let mut figlio = ui.new_child(egui::UiBuilder::new().max_rect(spazio));
+        let risposta = egui::Scene::new()
+            .zoom_range(1.0..=zoom_max)
+            .scroll_zooms(true)
+            .max_inner_size(scena.size())
+            .show(&mut figlio, &mut r, |ui| {
+                if let Some(pt) = disegna(ui, scena) {
+                    self.pt_per_mm = Some(pt);
+                }
+            })
+            .response;
+        self.rettangolo = if risposta.double_clicked() {
+            None
+        } else {
+            limita(r, scena, zoom_max)
+        };
+        if self.rettangolo.is_some() && risposta.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if self.rettangolo.is_some() && risposta.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        self.pulsanti(ui, spazio, scena, zoom_max);
+    }
+
+    /// − , percentuale e + nell'angolo in alto a destra. Stanno in un'area
+    /// propria: la scena si disegna su un livello sopra l'anteprima e li
+    /// coprirebbe.
+    fn pulsanti(&mut self, ui: &egui::Ui, spazio: Rect, scena: Rect, zoom_max: f32) {
+        let zoom = self.rettangolo.map_or(1.0, |r| scena.width() / r.width());
+        egui::Area::new(egui::Id::unique("zoom_anteprima"))
+            .order(egui::Order::Middle)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(spazio.right_top() + Vec2::new(-8.0, 8.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(4.0)
+                    .fill(Color32::from_white_alpha(230))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let meno = ui
+                                .add_enabled(zoom > 1.0, egui::Button::new("−"))
+                                .on_hover_text("Riduci");
+                            if meno.clicked() {
+                                self.ingrandisci(scena, 1.0 / PASSO, zoom_max);
+                            }
+                            let percentuale = ui
+                                .add_enabled(
+                                    zoom > 1.0,
+                                    egui::Button::new(format!("{:.0}%", zoom * 100.0))
+                                        .min_size(Vec2::new(52.0, 0.0)),
+                                )
+                                .on_hover_text(
+                                    "Torna ad «Adatta» (anche con doppio clic sull'anteprima)",
+                                );
+                            if percentuale.clicked() {
+                                self.rettangolo = None;
+                            }
+                            let piu = ui
+                                .add_enabled(zoom < zoom_max * 0.999, egui::Button::new("+"))
+                                .on_hover_text(
+                                    "Ingrandisci (anche con la rotellina; trascina per spostarti)",
+                                );
+                            if piu.clicked() {
+                                self.ingrandisci(scena, PASSO, zoom_max);
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Ingrandisce (fattore > 1) o riduce attorno al centro della vista.
+    fn ingrandisci(&mut self, scena: Rect, fattore: f32, zoom_max: f32) {
+        let r = self.rettangolo.unwrap_or(scena);
+        self.rettangolo = limita(
+            Rect::from_center_size(r.center(), r.size() / fattore),
+            scena,
+            zoom_max,
+        );
+    }
+}
+
+/// Riporta la vista `r` dentro la scena e nello zoom consentito (da 1 a
+/// `zoom_max`), mantenendo le proporzioni della scena. `None` = zoom 1, cioè
+/// «Adatta»: a zoom 1 c'è un solo posto dove la vista sta tutta nella scena.
+fn limita(r: Rect, scena: Rect, zoom_max: f32) -> Option<Rect> {
+    if !r.is_finite() || r.width() <= 0.0 {
+        return None;
+    }
+    let zoom = (scena.width() / r.width()).min(zoom_max);
+    if zoom <= 1.0 + 1e-3 {
+        return None;
+    }
+    let dim = scena.size() / zoom;
+    let min = scena.min.to_vec2();
+    let max = (scena.max - dim).to_vec2();
+    let angolo = (r.center() - dim / 2.0).to_vec2();
+    let angolo = Vec2::new(angolo.x.clamp(min.x, max.x), angolo.y.clamp(min.y, max.y));
+    Some(Rect::from_min_size(angolo.to_pos2(), dim))
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn scena() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))
+    }
+
+    fn vicini(a: Rect, b: Rect) -> bool {
+        (a.min - b.min).length() < 1e-3 && (a.max - b.max).length() < 1e-3
+    }
+
+    #[test]
+    fn zoom_uno_e_adatta() {
+        assert_eq!(limita(scena(), scena(), 8.0), None);
+        // Più piccola della scena = zoom sotto 1: non si riduce oltre «Adatta».
+        let grande = Rect::from_center_size(scena().center(), scena().size() * 2.0);
+        assert_eq!(limita(grande, scena(), 8.0), None);
+        assert_eq!(limita(Rect::NOTHING, scena(), 8.0), None);
+    }
+
+    #[test]
+    fn la_vista_resta_dentro_la_scena() {
+        // Zoom 2 spostato oltre l'angolo in basso a destra.
+        let r = Rect::from_min_size(Pos2::new(700.0, 500.0), Vec2::new(400.0, 300.0));
+        let atteso = Rect::from_min_size(Pos2::new(400.0, 300.0), Vec2::new(400.0, 300.0));
+        assert!(vicini(limita(r, scena(), 8.0).unwrap(), atteso));
+        // E oltre quello in alto a sinistra.
+        let r = Rect::from_min_size(Pos2::new(-50.0, -20.0), Vec2::new(400.0, 300.0));
+        let atteso = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        assert!(vicini(limita(r, scena(), 8.0).unwrap(), atteso));
+    }
+
+    #[test]
+    fn zoom_oltre_il_massimo_si_ferma_al_massimo() {
+        let r = Rect::from_center_size(Pos2::new(400.0, 300.0), Vec2::new(10.0, 7.5));
+        let limitata = limita(r, scena(), 4.0).unwrap();
+        assert!((limitata.width() - 200.0).abs() < 1e-3);
+        assert!((limitata.height() - 150.0).abs() < 1e-3);
+        assert!((limitata.center() - r.center()).length() < 1e-3);
+    }
+
+    #[test]
+    fn pulsanti_ingrandiscono_attorno_al_centro_e_tornano_ad_adatta() {
+        let mut v = Vista::default();
+        v.ingrandisci(scena(), PASSO, 8.0);
+        let r = v.rettangolo.unwrap();
+        assert!((scena().width() / r.width() - PASSO).abs() < 1e-3);
+        assert!((r.center() - scena().center()).length() < 1e-3);
+        v.ingrandisci(scena(), 1.0 / PASSO, 8.0);
+        assert_eq!(v.rettangolo, None);
+    }
+
+    #[test]
+    fn zoom_massimo_dal_millimetro() {
+        let mut v = Vista::default();
+        assert_eq!(v.zoom_max(), ZOOM_MAX_PREDEFINITO);
+        // Rotolo da 914 mm su ~700 pt: 0,77 pt per mm, zoom fino a ~21×.
+        v.pt_per_mm = Some(0.77);
+        assert!((v.zoom_max() - 16.0 / 0.77).abs() < 1e-3);
+        // Pagina già più grande del massimo: niente zoom, ma mai sotto 1.
+        v.pt_per_mm = Some(20.0);
+        assert_eq!(v.zoom_max(), 1.0);
+    }
+
+    #[test]
+    fn cambiando_documento_si_torna_ad_adatta() {
+        let mut v = Vista::default();
+        v.per((1, false));
+        v.ingrandisci(scena(), PASSO, 8.0);
+        v.per((1, false));
+        assert!(v.rettangolo.is_some());
+        v.per((1, true));
+        assert_eq!(v.rettangolo, None);
+        v.ingrandisci(scena(), PASSO, 8.0);
+        v.per((2, true));
+        assert_eq!(v.rettangolo, None);
+    }
+}

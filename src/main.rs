@@ -20,6 +20,7 @@ mod rotazione;
 mod snmp;
 mod stampante;
 mod stato;
+mod vista;
 
 use std::path::PathBuf;
 

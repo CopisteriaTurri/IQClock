@@ -23,6 +23,7 @@ use crate::pjl::{self, Formato, OpzioniJob, Sorgente};
 use crate::rotazione::{self, TOLLERANZA_MM};
 use crate::stampante;
 use crate::stato::{self, Cartuccia, StatoStampante};
+use crate::vista::Vista;
 
 const BLU_HP: Color32 = Color32::from_rgb(0x00, 0x7D, 0xBA);
 const ARANCIO: Color32 = Color32::from_rgb(0xC0, 0x60, 0x00);
@@ -359,6 +360,8 @@ pub struct App {
     nesting: bool,
     nesting_ruota: bool,
     cache_nesting: Option<CacheNesting>,
+    /// Zoom e spostamento dell'anteprima del documento selezionato.
+    vista: Vista,
     ultimo_controllo_file: std::time::Instant,
     extra_pjl: String,
     larghezza_rotolo: f64,
@@ -403,6 +406,7 @@ impl App {
             nesting: config.nesting,
             nesting_ruota: config.nesting_ruota,
             cache_nesting: None,
+            vista: Vista::default(),
             ultimo_controllo_file: std::time::Instant::now(),
             allineamento: Allineamento::Sinistra,
             rotolo_confermato: None,
@@ -1711,17 +1715,23 @@ impl App {
             return;
         };
 
+        // Zoom e spostamento valgono per questo documento in questo modo: la
+        // vista si toglie da `self` per tutta la durata del disegno.
+        let mut vista = std::mem::take(&mut self.vista);
+        vista.per((d.id, self.su_foglio()));
         if self.su_foglio() {
-            self.anteprima_foglio(ui, area, d);
-            return;
+            self.anteprima_foglio(ui, area, d, &mut vista);
+        } else {
+            self.anteprima_rotolo(ui, area, d, &mut vista);
         }
+        self.vista = vista;
+    }
 
-        // Il rotolo occupa la larghezza disponibile; le pagine, ognuna col suo
-        // formato, sono in scala una sotto l'altra.
+    /// Il rotolo occupa la larghezza disponibile; le pagine, ognuna col suo
+    /// formato, sono in scala una sotto l'altra.
+    fn anteprima_rotolo(&self, ui: &mut egui::Ui, area: Rect, d: &Documento, vista: &mut Vista) {
         let margine = 30.0;
-        let spazio_tra_pagine = 8.0;
         let rotolo_mm = self.rotolo_effettivo();
-        let scala = (area.width() - 2.0 * margine) / rotolo_mm as f32;
         let pagine_visibili = d.info.pagine.min(PAGINE_MAX);
         // Misure come escono dalla stampante: la T2600 ruota di 90° da sola
         // quando conviene (vedi `rotazione.rs`), scambiando i due lati. Le
@@ -1775,11 +1785,41 @@ impl App {
         testo.halign = Align::Center;
         let nota = ui.painter().layout_job(testo);
 
+        // La didascalia resta ferma sotto l'anteprima; rotolo e pagine stanno
+        // nella scena, che si ingrandisce e si sposta (#53).
+        let alto_nota = nota.size().y;
+        ui.painter().galley(
+            Pos2::new(area.center().x, area.bottom() - 8.0 - alto_nota),
+            nota,
+            Color32::from_gray(60),
+        );
+        let spazio = Rect::from_min_max(
+            area.min,
+            Pos2::new(area.right(), area.bottom() - 8.0 - alto_nota),
+        );
+        vista.mostra(ui, spazio, |ui, scena| {
+            self.disegna_rotolo(ui, scena, d, &misure, rotolo_mm)
+        });
+    }
+
+    /// Rotolo con le pagine una sotto l'altra, dentro `area` (coordinate della
+    /// scena dello zoom). Restituisce i punti per mm della carta.
+    fn disegna_rotolo(
+        &self,
+        ui: &egui::Ui,
+        area: Rect,
+        d: &Documento,
+        misure: &[(f64, f64, bool)],
+        rotolo_mm: f64,
+    ) -> Option<f32> {
+        let margine = 30.0;
+        let spazio_tra_pagine = 8.0;
+        let scala = (area.width() - 2.0 * margine) / rotolo_mm as f32;
         let lunghezza: f32 = misure
             .iter()
             .map(|(_, a, _)| *a as f32 * scala + spazio_tra_pagine)
             .sum();
-        let alto_disponibile = area.height() - 2.0 * margine - nota.size().y;
+        let alto_disponibile = area.height() - 2.0 * margine;
         // Se il rotolo è troppo lungo per la finestra riduco tutto in proporzione.
         let rid = (alto_disponibile / lunghezza).min(1.0);
         let rotolo = Rect::from_min_size(
@@ -1844,21 +1884,14 @@ impl App {
             }
             y += dim.y + spazio_tra_pagine * rid;
         }
-
-        let alto_nota = nota.size().y;
-        p.galley(
-            Pos2::new(area.center().x, area.bottom() - 8.0 - alto_nota),
-            nota,
-            Color32::from_gray(60),
-        );
+        Some(scala * rid)
     }
 
     /// Con il foglio singolo l'anteprima disegna i fogli al posto del rotolo:
     /// una pagina per foglio, tagliata sul bordo se non ci entra.
-    fn anteprima_foglio(&self, ui: &mut egui::Ui, area: Rect, d: &Documento) {
+    fn anteprima_foglio(&self, ui: &mut egui::Ui, area: Rect, d: &Documento, vista: &mut Vista) {
         let foglio = self.foglio;
         let margine = 30.0;
-        let spazio_tra_fogli = 14.0;
         // Senza pagine renderizzate resta il foglio vuoto: si vede almeno il
         // formato su cui uscirà.
         let pagine_visibili = d.info.pagine.clamp(1, PAGINE_MAX);
@@ -1923,12 +1956,38 @@ impl App {
         testo.halign = Align::Center;
         let nota = ui.painter().layout_job(testo);
 
+        let alto_nota = nota.size().y;
+        ui.painter().galley(
+            Pos2::new(area.center().x, area.bottom() - 8.0 - alto_nota),
+            nota,
+            Color32::from_gray(60),
+        );
+        let spazio = Rect::from_min_max(
+            area.min,
+            Pos2::new(area.right(), area.bottom() - 8.0 - alto_nota),
+        );
+        vista.mostra(ui, spazio, |ui, scena| {
+            Self::disegna_fogli(ui, scena, d, foglio, &misure)
+        });
+    }
+
+    /// Fogli uno sotto l'altro con la loro pagina, dentro `area` (coordinate
+    /// della scena dello zoom). Restituisce i punti per mm della carta.
+    fn disegna_fogli(
+        ui: &mut egui::Ui,
+        area: Rect,
+        d: &Documento,
+        foglio: Foglio,
+        misure: &[Option<(f64, f64)>],
+    ) -> Option<f32> {
+        let margine = 30.0;
+        let spazio_tra_fogli = 14.0;
         // Stessa scala per tutti i fogli: la larghezza disponibile, poi si
         // riduce tutto se la colonna non entra in altezza.
-        let n = pagine_visibili as f32;
+        let n = misure.len() as f32;
         let scala = (area.width() - 2.0 * margine) / foglio.larghezza_mm as f32;
         let altezza = n * foglio.altezza_mm as f32 * scala + (n - 1.0) * spazio_tra_fogli;
-        let alto_disponibile = area.height() - 2.0 * margine - nota.size().y;
+        let alto_disponibile = area.height() - 2.0 * margine;
         let rid = (alto_disponibile / altezza).min(1.0);
         let larghezza = foglio.larghezza_mm as f32 * scala * rid;
         let altezza_foglio = foglio.altezza_mm as f32 * scala * rid;
@@ -1942,7 +2001,7 @@ impl App {
                 // La pagina si disegna dentro il foglio, tagliata sul bordo:
                 // quello che sborda non uscirebbe.
                 let mut figlio = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                figlio.set_clip_rect(r);
+                figlio.shrink_clip_rect(r);
                 figlio
                     .painter()
                     .rect_filled(r, 0.0, Color32::from_gray(250));
@@ -1971,7 +2030,7 @@ impl App {
                 Stroke::new(1.0, Color32::from_gray(160)),
                 StrokeKind::Outside,
             );
-            if pagine_visibili > 1 {
+            if misure.len() > 1 {
                 p.text(
                     Pos2::new(r.right() + 4.0, r.top()),
                     Align2::LEFT_TOP,
@@ -1982,13 +2041,7 @@ impl App {
             }
             y += altezza_foglio + spazio_tra_fogli * rid;
         }
-
-        let alto_nota = nota.size().y;
-        ui.painter().galley(
-            Pos2::new(area.center().x, area.bottom() - 8.0 - alto_nota),
-            nota,
-            Color32::from_gray(60),
-        );
+        Some(scala * rid)
     }
 
     /// Con il nesting l'anteprima mostra i fogli di tutta la coda: basta
