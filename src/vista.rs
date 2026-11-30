@@ -74,11 +74,14 @@ impl Vista {
                 }
             })
             .response;
-        self.rettangolo = if risposta.double_clicked() {
-            None
-        } else {
-            limita(r, scena, zoom_max).map(|r| frazioni(r, scena))
-        };
+        // Si salva solo quello che l'utente ha cambiato: allargando la finestra
+        // lo zoom massimo scende e la vista si disegna più larga, ma lo zoom
+        // scelto torna quando la finestra si restringe.
+        if risposta.double_clicked() {
+            self.rettangolo = None;
+        } else if risposta.changed() {
+            self.rettangolo = limita(r, scena, zoom_max).map(|r| frazioni(r, scena));
+        }
         if self.rettangolo.is_some() && risposta.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if self.rettangolo.is_some() && risposta.hovered() {
@@ -91,7 +94,9 @@ impl Vista {
     /// propria: la scena si disegna su un livello sopra l'anteprima e li
     /// coprirebbe.
     fn pulsanti(&mut self, ui: &egui::Ui, spazio: Rect, scena: Rect, zoom_max: f32) {
-        let zoom = self.rettangolo.map_or(1.0, |r| 1.0 / r.width());
+        let zoom = self
+            .in_scena(scena, zoom_max)
+            .map_or(1.0, |r| scena.width() / r.width());
         egui::Area::new(egui::Id::unique("zoom_anteprima"))
             .order(egui::Order::Middle)
             .pivot(Align2::RIGHT_TOP)
@@ -330,5 +335,19 @@ mod test {
             let ritorno = uv_a_schermo(schermo_a_uv(r, pagina, ruotata), pagina, ruotata);
             assert!(vicini(ritorno, r), "ruotata = {ruotata}: {ritorno:?}");
         }
+    }
+
+    #[test]
+    fn lo_zoom_oltre_il_massimo_di_adesso_resta_salvato() {
+        let mut v = Vista::default();
+        v.ingrandisci(scena(), 10.0, 16.0);
+        let salvata = v.rettangolo;
+        // Finestra più larga: il massimo scende a 8, la vista si disegna a 8
+        // ma quella scelta non cambia.
+        let r = v.in_scena(scena(), 8.0).unwrap();
+        assert!((scena().width() / r.width() - 8.0).abs() < 1e-3);
+        assert_eq!(v.rettangolo, salvata);
+        let r = v.in_scena(scena(), 16.0).unwrap();
+        assert!((scena().width() / r.width() - 10.0).abs() < 1e-3);
     }
 }

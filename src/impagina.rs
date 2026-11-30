@@ -352,7 +352,7 @@ impl RasterComposto {
 
     /// Riga `y` larga quanto la pagina, in RGB: bande bianche, contenuto e, se
     /// c'è, la linea nera sul bordo esterno del pezzo.
-    fn riga(&self, y: u32, out: &mut [u8]) {
+    pub fn riga(&self, y: u32, out: &mut [u8]) {
         out.fill(255);
         let ((dx, dy), spessore) = self
             .cornice
@@ -385,21 +385,6 @@ impl RasterComposto {
     }
 
     /// L'immagine intera larga quanto la pagina (per l'anteprima, a bassa risoluzione).
-    /// Solo il rettangolo (`x`, `y`, `l`, `a`) della pagina, riga per riga:
-    /// per lo zoom dell'anteprima, senza allocare la pagina intera, che per
-    /// un pezzo piccolo ma molto denso su un rotolo largo sarebbe di GB.
-    pub fn ritaglio(&self, x: u32, y: u32, l: u32, a: u32) -> RgbImage {
-        let mut riga = vec![0u8; self.larghezza_px as usize * 3];
-        let mut out = RgbImage::new(l, a);
-        let byte = l as usize * 3;
-        for (dy, dest) in out.chunks_exact_mut(byte).enumerate() {
-            self.riga(y + dy as u32, &mut riga);
-            let x = x as usize * 3;
-            dest.copy_from_slice(&riga[x..x + byte]);
-        }
-        out
-    }
-
     pub fn su_rotolo(&self) -> RgbImage {
         let mut out = RgbImage::new(self.larghezza_px, self.altezza_px());
         let byte = self.larghezza_px as usize * 3;

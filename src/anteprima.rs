@@ -337,16 +337,11 @@ fn dettaglio_raster(img: &Raster, g: Regione) -> Dettaglio {
     let y0 = (g.uv.min.y * a).floor().clamp(0.0, a - 1.0);
     let x1 = (g.uv.max.x * l).ceil().clamp(x0 + 1.0, l);
     let y1 = (g.uv.max.y * a).ceil().clamp(y0 + 1.0, a);
-    let ritaglio = img.ritaglio(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+    let (rl, ra) = ((x1 - x0) as u32, (y1 - y0) as u32);
     // Più pixel di quelli che ci sono non servono: si ingrandisce la texture.
-    let px = [
-        g.px[0].min(ritaglio.width()).max(1),
-        g.px[1].min(ritaglio.height()).max(1),
-    ];
-    let filtro = image::imageops::FilterType::Triangle;
-    let rgba =
-        image::DynamicImage::ImageRgb8(image::imageops::resize(&ritaglio, px[0], px[1], filtro))
-            .to_rgba8();
+    let px = [g.px[0].clamp(1, rl), g.px[1].clamp(1, ra)];
+    let ridotto = img.ritaglio_ridotto(x0 as u32, y0 as u32, rl, ra, px[0], px[1]);
+    let rgba = image::DynamicImage::ImageRgb8(ridotto).to_rgba8();
     Dettaglio {
         regione: Regione {
             uv: Rect::from_min_max(Pos2::new(x0 / l, y0 / a), Pos2::new(x1 / l, y1 / a)),
@@ -708,12 +703,74 @@ impl Raster {
         }
     }
 
-    /// Solo il rettangolo chiesto (per il dettaglio dello zoom).
-    fn ritaglio(&self, x: u32, y: u32, l: u32, a: u32) -> image::RgbImage {
+    /// Riga `y` intera, in RGB.
+    fn riga(&self, y: u32, out: &mut [u8]) {
         match self {
-            Raster::Semplice(img) => image::imageops::crop_imm(img, x, y, l, a).to_image(),
-            Raster::Composto(c) => c.ritaglio(x, y, l, a),
+            Raster::Semplice(img) => {
+                let byte = img.width() as usize * 3;
+                let inizio = y as usize * byte;
+                out.copy_from_slice(&img.as_raw()[inizio..inizio + byte]);
+            }
+            Raster::Composto(c) => c.riga(y, out),
         }
+    }
+
+    /// Il rettangolo (`x`, `y`, `l`, `a`) ridotto a `pl` × `pa` pixel (non più
+    /// di `l` × `a`) con la media dei pixel che cadono in ognuno: si legge una
+    /// riga alla volta, così la memoria è quella dell'uscita anche quando la
+    /// regione, alla densità del contenuto, sarebbe di GB. La media tiene
+    /// anche una linea di taglio più sottile di un pixel d'uscita.
+    fn ritaglio_ridotto(
+        &self,
+        x: u32,
+        y: u32,
+        l: u32,
+        a: u32,
+        pl: u32,
+        pa: u32,
+    ) -> image::RgbImage {
+        let (pl, pa) = (pl.clamp(1, l), pa.clamp(1, a));
+        let mut riga = vec![0u8; self.dimensioni().0 as usize * 3];
+        // Colonna d'uscita di ogni colonna della regione, e quante ne raccoglie.
+        let colonne: Vec<usize> = (0..l as u64)
+            .map(|i| (i * pl as u64 / l as u64) as usize)
+            .collect();
+        let mut per_colonna = vec![0u32; pl as usize];
+        for &c in &colonne {
+            per_colonna[c] += 1;
+        }
+        let mut somme = vec![0u32; pl as usize * 3];
+        let mut out = image::RgbImage::new(pl, pa);
+        let mut righe = 0u32;
+        let mut corrente = 0u32;
+        let mut scrivi = |j: u32, somme: &mut [u32], righe: u32| {
+            for (c, &n) in per_colonna.iter().enumerate() {
+                let n = n * righe;
+                let px = out.get_pixel_mut(c as u32, j);
+                for k in 0..3 {
+                    px.0[k] = ((somme[c * 3 + k] + n / 2) / n) as u8;
+                }
+            }
+            somme.fill(0);
+        };
+        for dy in 0..a {
+            let j = (dy as u64 * pa as u64 / a as u64) as u32;
+            if j != corrente {
+                scrivi(corrente, &mut somme, righe);
+                corrente = j;
+                righe = 0;
+            }
+            self.riga(y + dy, &mut riga);
+            let sorgente = &riga[x as usize * 3..(x + l) as usize * 3];
+            for (p, &c) in sorgente.as_chunks::<3>().0.iter().zip(&colonne) {
+                for k in 0..3 {
+                    somme[c * 3 + k] += p[k] as u32;
+                }
+            }
+            righe += 1;
+        }
+        scrivi(corrente, &mut somme, righe);
+        out
     }
 }
 
@@ -1501,7 +1558,8 @@ mod test {
     }
 
     /// Il ritaglio composto riga per riga è uguale alla stessa zona della
-    /// pagina composta intera (impaginata sul rotolo, con la cornice).
+    /// pagina composta intera (impaginata sul rotolo, con la cornice), e
+    /// ridotto è la media dei blocchi di pixel.
     #[test]
     fn ritaglio_composto_uguale_alla_pagina_intera() {
         let mut img = image::RgbImage::from_pixel(300, 200, image::Rgb([255, 255, 255]));
@@ -1528,8 +1586,26 @@ mod test {
             assert!(matches!(c.img, Raster::Composto(_)));
             let (l, a) = c.img.dimensioni();
             let (x, y, rl, ra) = (l / 3, a / 4, l / 2, a / 2);
-            let ritaglio = c.img.ritaglio(x, y, rl, ra);
+            let ritaglio = c.img.ritaglio_ridotto(x, y, rl, ra, rl, ra);
+            // Ridotto a un quarto in larghezza e a metà in altezza: ogni pixel è
+            // la media del blocco 4 × 2 corrispondente.
+            let ridotto = c.img.ritaglio_ridotto(x, y, 40, 20, 10, 10);
             let intera = c.img.intera();
+            for (j, i) in [(0u32, 0u32), (9, 9), (3, 7)] {
+                for k in 0..3 {
+                    let mut somma = 0u32;
+                    for dy in 0..2 {
+                        for dx in 0..4 {
+                            somma += intera.get_pixel(x + i * 4 + dx, y + j * 2 + dy).0[k] as u32;
+                        }
+                    }
+                    assert_eq!(
+                        ridotto.get_pixel(i, j).0[k] as u32,
+                        (somma + 4) / 8,
+                        "pixel ({i}, {j}) canale {k}"
+                    );
+                }
+            }
             assert_eq!((intera.width(), intera.height()), (l, a));
             assert_eq!(
                 ritaglio,

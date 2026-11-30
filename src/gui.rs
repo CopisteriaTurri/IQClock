@@ -1658,7 +1658,7 @@ impl App {
                             Vec2::new(ui.available_width(), 90.0),
                             Sense::hover(),
                         );
-                        disegna_pagina(ui, rect, d, 0, false);
+                        disegna_pagina(ui, rect, d, 0, false, false);
                         ui.label(RichText::new(&d.nome).small().strong());
                         let mut didascalia = format!(
                             "{} · {}",
@@ -1768,10 +1768,13 @@ impl App {
         let area = ui.available_rect_before_wrap();
         ui.painter().rect_filled(area, 0.0, Color32::from_gray(225));
         if self.nesting_attivo() {
+            // Il nesting non ha zoom: un dettaglio ancora in arrivo non serve.
+            self.dettagli_chiesti = None;
             self.anteprima_nesting(ui, area);
             return;
         }
         let Some(d) = self.selezionato.and_then(|i| self.documenti.get(i)) else {
+            self.dettagli_chiesti = None;
             ui.painter().text(
                 area.center(),
                 Align2::CENTER_CENTER,
@@ -1799,6 +1802,15 @@ impl App {
     /// Chiede i dettagli che lo zoom vuole, quando la vista è ferma da
     /// [`ATTESA_DETTAGLIO`] e non sono già stati chiesti.
     fn chiedi_dettagli(&mut self, ctx: &egui::Context, id: u64, voluti: Vec<Regione>) {
+        // I dettagli chiesti per un altro documento, se arrivano, si scartano:
+        // non si guarda più quello.
+        if self
+            .dettagli_chiesti
+            .as_ref()
+            .is_some_and(|(i, _, _)| *i != id)
+        {
+            self.dettagli_chiesti = None;
+        }
         let Some(d) = self.documenti.iter().find(|d| d.id == id) else {
             return;
         };
@@ -1986,7 +1998,7 @@ impl App {
                 _ => 0.0,
             };
             let r = Rect::from_min_size(Pos2::new(rotolo.left() + margine, y), dim);
-            voluti.extend(disegna_pagina(ui, r, d, n, *ruotata));
+            voluti.extend(disegna_pagina(ui, r, d, n, *ruotata, true));
             if *ruotata || d.pagine.get(n).is_some_and(|p| p.ruotata) {
                 p.text(
                     r.left_top() + Vec2::new(5.0, 4.0),
@@ -2153,6 +2165,7 @@ impl App {
                         d,
                         i,
                         ruotata,
+                        true,
                     ));
                 }
             }
@@ -2363,7 +2376,7 @@ impl App {
                     ),
                     Vec2::new(pl as f32 * scala, pa as f32 * scala),
                 );
-                disegna_pagina(ui, r, d, posto.id.1, posto.ruotato);
+                disegna_pagina(ui, r, d, posto.id.1, posto.ruotato, false);
                 // Copie del pezzo: quale copia è e quante ne sono in tutto, così
                 // si vede nell'anteprima cosa moltiplica il numero scelto nella
                 // sezione NESTING (o in COPIE).
@@ -2450,12 +2463,16 @@ fn barra_inchiostro(ui: &mut egui::Ui, c: &Cartuccia) {
 /// Pagina `n` del documento: l'immagine renderizzata se c'è, altrimenti una
 /// pagina bianca con il formato, centrata in `spazio` con le sue proporzioni.
 /// Con `ruotata` la pagina è girata di 90°, come la stampa la stampante.
+/// Con `zoom` (solo rotolo e foglio, che si ingrandiscono) disegna anche il
+/// dettaglio e restituisce la regione che servirebbe; miniature della coda e
+/// nesting restano sulla miniatura, che lì basta.
 fn disegna_pagina(
     ui: &egui::Ui,
     spazio: Rect,
     d: &Documento,
     n: usize,
     ruotata: bool,
+    zoom: bool,
 ) -> Option<Regione> {
     let pagina = d.pagine.get(n);
     let tex = pagina.map(|p| &p.tex);
@@ -2492,6 +2509,9 @@ fn disegna_pagina(
         return None;
     };
     disegna_texture(ui, &pagina.tex, r, ruotata);
+    if !zoom {
+        return None;
+    }
     // Il dettaglio dello zoom sopra la miniatura, dove c'è: fuori resta la
     // miniatura, che è la stessa pagina con meno pixel.
     if let Some(det) = &pagina.dettaglio {
