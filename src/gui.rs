@@ -184,7 +184,7 @@ struct Documento {
     /// Prime pagine renderizzate (vuoto finché non arrivano, o se l'anteprima
     /// non è disponibile).
     pagine: Vec<PaginaMostrata>,
-    errore_anteprima: Option<&'static str>,
+    errore_anteprima: Option<String>,
     /// DPI effettivi più bassi delle immagini del documento, se misurati.
     dpi: Option<file::DpiStampa>,
     /// true se i DPI sono solo delle prime pagine del PDF.
@@ -989,8 +989,11 @@ impl App {
                         .iter_mut()
                         .find(|d| d.id == id && d.anteprima == chiave)
                     {
-                        d.errore_anteprima = esito.as_ref().err().copied();
-                        let pagine = esito.unwrap_or_default();
+                        let (pagine, errore) = match esito {
+                            Ok(pagine) => (pagine, None),
+                            Err(errore) => (Vec::new(), Some(errore)),
+                        };
+                        d.errore_anteprima = errore;
                         // I DPI sono del documento (il minimo fra le pagine):
                         // arrivano uguali su tutte.
                         d.dpi = pagine.first().and_then(|p| {
@@ -1689,7 +1692,7 @@ impl App {
                             didascalia.push_str(" · 90°");
                         }
                         ui.label(RichText::new(didascalia).small());
-                        if let Some(errore) = d.errore_anteprima {
+                        if let Some(errore) = &d.errore_anteprima {
                             ui.label(RichText::new(errore).small().color(ARANCIO));
                         }
                         if !d.info.formati_pagine.is_empty() {
@@ -1900,7 +1903,7 @@ impl App {
             nota.push_str(&format!(" (mostrate {pagine_visibili})"));
         }
         let tolleranza = rotolo_mm + TOLLERANZA_MM;
-        if let Some(errore) = d.errore_anteprima {
+        if let Some(errore) = &d.errore_anteprima {
             nota.push_str(&format!("\n{errore}"));
         } else if misure.iter().any(|(l, a, _)| l.min(*a) > tolleranza) {
             nota.push_str("\nAttenzione: una pagina non entra nel rotolo, la stampante la ridimensionerà o taglierà");
@@ -2067,7 +2070,7 @@ impl App {
         if d.info.pagine > pagine_visibili {
             nota.push_str(&format!(" (mostrate {pagine_visibili})"));
         }
-        if let Some(errore) = d.errore_anteprima {
+        if let Some(errore) = &d.errore_anteprima {
             nota.push_str(&format!("\n{errore}"));
         } else if self.adatta_foglio && d.adattabile_al_foglio() {
             let percentuali: Vec<String> = (0..pagine_visibili)

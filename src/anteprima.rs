@@ -106,7 +106,7 @@ enum Contenuto {
 /// così chi le riceve scarta i risultati di una richiesta ormai superata.
 pub type Chiave = (Option<Impaginazione>, Lavorazione);
 
-pub type EsitoPagine = Result<Vec<Pagina>, &'static str>;
+pub type EsitoPagine = Result<Vec<Pagina>, String>;
 
 pub struct Anteprime {
     richieste: Sender<Lavoro>,
@@ -358,22 +358,23 @@ fn dettaglio_raster(img: &Raster, g: Regione) -> Dettaglio {
     }
 }
 
-/// Una richiesta del thread anteprime: i PDF senza pdfium (o illeggibili)
-/// danno zero pagine ma non bloccano il resto (le immagini funzionano comunque).
 fn verifica_anteprima(
     formato: Formato,
     percorso: &Path,
     lav: &Lavorazione,
     imp: Option<&Impaginazione>,
-) -> Result<(), &'static str> {
-    if formato == Formato::Tiff
-        && let Ok(Some(motivo)) = lavorazione::rifiuto_anteprima_tiff(percorso, lav, imp)
-    {
-        return Err(motivo);
+) -> Result<(), String> {
+    if formato != Formato::Tiff {
+        return Ok(());
     }
-    Ok(())
+    match lavorazione::rifiuto_anteprima_tiff(percorso, lav, imp) {
+        Ok(None) => Ok(()),
+        Ok(Some(motivo)) => Err(motivo.to_owned()),
+        Err(errore) => Err(format!("Verifica del TIFF non riuscita: {errore:#}")),
+    }
 }
 
+/// I PDF senza pdfium (o illeggibili) danno zero pagine senza bloccare il resto.
 fn pagine_per_richiesta(
     pdfium: &Result<Pdfium, String>,
     percorso: &Path,
@@ -1387,6 +1388,23 @@ mod test {
                 .is_empty()
         );
         std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn tiff_con_cornice_segnala_un_errore_di_verifica() {
+        let tiff = file::FileTemporaneo::nuovo("tiff");
+        let lav = Lavorazione {
+            cornice: Some(lavorazione::Cornice::default()),
+            ..Default::default()
+        };
+        let senza_pdfium = Err(messaggio_pdfium_mancante());
+
+        // Durante la sostituzione di un file in coda, il percorso può mancare.
+        let errore =
+            pagine_per_richiesta(&senza_pdfium, tiff.percorso(), Formato::Tiff, &lav, None)
+                .err()
+                .expect("la verifica fallita deve produrre un avviso");
+        assert!(errore.contains("apertura del TIFF"), "{errore}");
     }
 
     #[test]
