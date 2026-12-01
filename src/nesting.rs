@@ -26,6 +26,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use crate::file;
 use crate::pjl::Formato;
+use crate::testi::t;
 
 const MM_PT: f64 = 72.0 / 25.4;
 /// Tolleranza sulle misure in mm: assorbe gli arrotondamenti pt → mm.
@@ -275,11 +276,11 @@ fn componi_foglio(foglio: &Foglio, sorgenti: &[Sorgente], larghezza_mm: f64) -> 
         let sorgente = sorgenti
             .iter()
             .find(|s| s.id == posto.id.0)
-            .with_context(|| format!("documento {} sconosciuto al nesting", posto.id.0))?;
+            .with_context(|| (t().documento_sconosciuto_nesting)(posto.id.0))?;
         let (l, a) = *sorgente
             .misure
             .get(posto.id.1)
-            .with_context(|| format!("pagina {} senza misure", posto.id.1))?;
+            .with_context(|| (t().pagina_nesting_senza_misure)(posto.id.1))?;
         let chiave = (sorgente.id, posto.id.1);
         if !risorse.contains_key(&chiave) {
             let (xobject, larghezza, altezza) =
@@ -351,7 +352,7 @@ fn componi_foglio(foglio: &Foglio, sorgenti: &[Sorgente], larghezza_mm: f64) -> 
 
     let mut out = Vec::new();
     doc.save_to(&mut out)
-        .context("scrittura del foglio annidato")?;
+        .context(t().scrittura_foglio_annidato)?;
     Ok(out)
 }
 
@@ -370,9 +371,9 @@ fn crea_oggetto(
             }
             let pagina = *importati[&sorgente.id]
                 .get(posto.id.1)
-                .with_context(|| format!("pagina {} assente nel PDF", posto.id.1))?;
+                .with_context(|| (t().pagina_assente_nel_pdf)(posto.id.1))?;
             let ([x0, y0, x1, y1], ruota) =
-                file::box_e_rotazione(doc, pagina).context("pagina senza misure")?;
+                file::box_e_rotazione(doc, pagina).context(t().pagina_senza_misure)?;
             let (larghezza, altezza) = if ruota % 180 == 90 {
                 (y1 - y0, x1 - x0)
             } else {
@@ -395,9 +396,9 @@ fn crea_oggetto(
 /// rinumera gli oggetti dopo l'ultimo id usato e li copia. Restituisce gli id
 /// delle pagine, nell'ordine delle pagine.
 fn importa_pdf(dest: &mut Document, dati: &[u8]) -> Result<Vec<ObjectId>> {
-    let mut sorgente = Document::load_mem(dati).context("apertura del PDF da annidare")?;
+    let mut sorgente = Document::load_mem(dati).context(t().apertura_pdf_da_annidare)?;
     if sorgente.is_encrypted() {
-        bail!("PDF cifrato: non si può annidare");
+        bail!("{}", t().pdf_cifrato_nesting);
     }
     sorgente.renumber_objects_with(dest.max_id + 1);
     let pagine: Vec<ObjectId> = sorgente.get_pages().into_values().collect();
@@ -412,9 +413,9 @@ fn importa_pdf(dest: &mut Document, dati: &[u8]) -> Result<Vec<ObjectId>> {
 /// con la matrice che porta lo spazio utente (compreso `/Rotate`) dentro il box.
 fn form_xobject(doc: &Document, pagina: ObjectId) -> Result<Stream> {
     let ([x0, y0, x1, y1], ruota) =
-        file::box_e_rotazione(doc, pagina).context("pagina senza misure")?;
+        file::box_e_rotazione(doc, pagina).context(t().pagina_senza_misure)?;
     if ruota % 90 != 0 {
-        bail!("pagina ruotata di {ruota}°: non si può annidare");
+        bail!("{}", (t().pagina_ruotata_nesting)(ruota));
     }
     let (matrice, ..) = matrice_visuale([x0, y0, x1, y1], ruota);
     let risorse = file::ereditato(doc, pagina, b"Resources")
@@ -460,15 +461,15 @@ pub struct Jpeg {
 pub fn dimensioni_jpeg(dati: &[u8]) -> Result<Jpeg> {
     let mut lettore = Cursor::new(dati);
     let mut testa = [0u8; 2];
-    lettore.read_exact(&mut testa).context("JPEG troncato")?;
+    lettore.read_exact(&mut testa).context(t().jpeg_troncato)?;
     if testa != [0xFF, 0xD8] {
-        bail!("non è un JPEG");
+        bail!("{}", t().non_jpeg);
     }
     let mut adobe = false;
     loop {
         let Some((marcatore, offset, lunghezza)) = file::prossimo_segmento_jpeg(&mut lettore)
         else {
-            bail!("JPEG senza intestazione SOF");
+            bail!("{}", t().jpeg_senza_sof);
         };
         match marcatore {
             0xEE => {
@@ -481,12 +482,11 @@ pub fn dimensioni_jpeg(dati: &[u8]) -> Result<Jpeg> {
                 }
             }
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                let sof =
-                    file::leggi_a(&mut lettore, offset, 6).context("intestazione SOF troncata")?;
+                let sof = file::leggi_a(&mut lettore, offset, 6).context(t().sof_troncata)?;
                 let altezza = u16::from_be_bytes([sof[1], sof[2]]);
                 let larghezza = u16::from_be_bytes([sof[3], sof[4]]);
                 if larghezza == 0 || altezza == 0 {
-                    bail!("JPEG senza dimensioni");
+                    bail!("{}", t().jpeg_senza_dimensioni);
                 }
                 return Ok(Jpeg {
                     larghezza: u32::from(larghezza),
@@ -500,7 +500,7 @@ pub fn dimensioni_jpeg(dati: &[u8]) -> Result<Jpeg> {
         }
         lettore
             .seek(SeekFrom::Start(offset + lunghezza))
-            .context("JPEG troncato")?;
+            .context(t().jpeg_troncato)?;
     }
 }
 

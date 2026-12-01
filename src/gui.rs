@@ -25,7 +25,8 @@ use crate::nesting::{self, Nesting};
 use crate::pjl::{self, Formato, OpzioniJob, Sorgente};
 use crate::rotazione::{self, TOLLERANZA_MM};
 use crate::stampante;
-use crate::stato::{self, Cartuccia, StatoStampante};
+use crate::stato::{self, Cartuccia, Inchiostro, StatoStampante};
+use crate::testi::{self, Lingua, SceltaLingua, t};
 use crate::vista::{self, Vista};
 
 const BLU_HP: Color32 = Color32::from_rgb(0x00, 0x7D, 0xBA);
@@ -146,11 +147,12 @@ impl ModoScala {
     }
 
     fn etichetta(self) -> &'static str {
+        let t = t();
         match self {
-            ModoScala::Originale => "Originale",
-            ModoScala::Formato => "Formato",
-            ModoScala::Percentuale => "Percentuale",
-            ModoScala::Misura => "Misura",
+            ModoScala::Originale => t.originale,
+            ModoScala::Formato => t.formato,
+            ModoScala::Percentuale => t.percentuale,
+            ModoScala::Misura => t.misura,
         }
     }
 }
@@ -566,24 +568,21 @@ impl App {
             });
         let (testo, colore) = if let Some((l, a, min_corto, min_lungo)) = stretto {
             (
-                format!(
-                    "Foglio troppo piccolo: è {l:.0} × {a:.0} mm, la stampante ne vuole almeno \
-                     {min_corto:.0} × {min_lungo:.0} mm"
-                ),
+                (t().foglio_troppo_piccolo)(l, a, min_corto, min_lungo),
                 ARANCIO,
             )
         } else if pronto {
-            ("Foglio caricato".to_string(), Color32::DARK_GREEN)
+            (t().foglio_caricato.to_string(), Color32::DARK_GREEN)
         } else {
             let stato = ingresso
                 .map(|i| i.descrizione_lunga())
-                .unwrap_or_else(|| "ingresso manuale non dichiarato".into());
-            (format!("In attesa del foglio — {stato}"), ARANCIO)
+                .unwrap_or_else(|| t().manuale_non_dichiarato.into());
+            ((t().in_attesa_del_foglio)(&stato), ARANCIO)
         };
         let resta = ATTESA_FOGLIO
             .saturating_sub(attesa.inizio.elapsed())
             .as_secs();
-        Some((format!("{testo} (controllo per altri {resta} s)"), colore))
+        Some(((t().controllo_ancora)(&testo, resta), colore))
     }
 
     /// Foglio minimo che la stampante chiede per le pagine del documento, in
@@ -875,16 +874,16 @@ impl App {
                     Vec::new()
                 }
                 Ok(annidamento) => {
+                    let opz = OpzioniJob {
+                        nome: pjl::nome_job_nesting(annidamento.documenti),
+                        ..base
+                    };
                     // Un documento può finire su più fogli: vale l'esito peggiore,
                     // se no un foglio fallito seguito da uno riuscito farebbe
                     // credere che sia uscito tutto.
                     let mut esiti: std::collections::HashMap<u64, Result<(), String>> =
                         std::collections::HashMap::new();
                     for foglio in &annidamento.fogli {
-                        let opz = OpzioniJob {
-                            nome: format!("Nesting ({} file)", annidamento.documenti),
-                            ..base.clone()
-                        };
                         let r = invia(
                             foglio.file.percorso(),
                             Formato::Pdf,
@@ -921,8 +920,9 @@ impl App {
     fn salva_prn(&mut self, i: usize) {
         let doc = &self.documenti[i];
         let Some(dest) = rfd::FileDialog::new()
+            .set_title(t().salva_prn)
             .set_file_name(format!("{}.prn", doc.nome))
-            .add_filter("File di stampa", &["prn"])
+            .add_filter(t().filtro_prn, &["prn"])
             .save_file()
         else {
             return;
@@ -939,7 +939,8 @@ impl App {
                 )
             });
         if let Err(e) = r {
-            self.avvisi.push(format!("Salvataggio non riuscito: {e:#}"));
+            self.avvisi
+                .push((t().salvataggio_non_riuscito)(&format!("{e:#}")));
         }
     }
 
@@ -1077,542 +1078,589 @@ impl App {
     /// Mostra i controlli di stampa in un pannello scorrevole e propaga
     /// la cornice scelta alle lavorazioni dei documenti già in coda.
     fn pannello_impostazioni(&mut self, ui: &mut egui::Ui) {
+        let t = t();
         // Le sezioni sono più alte della finestra minima: scorrono, mentre il
         // pulsante Stampa resta fermo in fondo.
         let altezza = (ui.available_height() - 104.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(altezza).show(ui, |ui| {
-        ui.add_space(8.0);
-        ui.heading("Impostazioni di stampa");
-        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .max_height(altezza)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.heading(t.impostazioni_di_stampa);
+                ui.add_space(8.0);
 
-        sezione(ui, "STAMPANTE");
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.config.host).desired_width(130.0));
-            ui.label(":");
-            ui.add(egui::DragValue::new(&mut self.config.porta));
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Aggiorna stato").clicked() {
-                self.verifica_stampante(ui.ctx());
-            }
-            if self.verifica_in_corso {
-                ui.spinner();
-            }
-        });
-        match &self.stato_stampante {
-            Some(Ok(s)) => {
-                if let Some(m) = &s.modello {
-                    ui.label(RichText::new(m).strong());
-                }
-                let colore = if s.ok() { Color32::DARK_GREEN } else { ARANCIO };
-                ui.colored_label(colore, s.descrizione());
-                for i in &s.ingressi {
-                    let colore = if i.pronto() { Color32::DARK_GREEN } else { Color32::GRAY };
-                    let nome = match i.nome.as_str() {
-                        "ROLL" => "Rotolo",
-                        "MANUAL_FEED" => "Foglio singolo",
-                        n => n,
-                    };
-                    ui.colored_label(colore, format!("{nome}: {}", i.descrizione_lunga()));
-                }
-                if let Some((testo, colore)) = self.attesa_foglio_testo() {
-                    ui.colored_label(colore, testo);
-                }
-                for c in &s.cartucce {
-                    barra_inchiostro(ui, c);
-                }
-            }
-            Some(Err(e)) => {
-                ui.colored_label(Color32::RED, e);
-            }
-            None => {}
-        }
-
-        ui.separator();
-        sezione(ui, "CARTA");
-        egui::ComboBox::from_id_salt("sorgente")
-            .selected_text(self.sorgente.etichetta())
-            .width(200.0)
-            .show_ui(ui, |ui| {
-                for s in Sorgente::TUTTE {
-                    ui.selectable_value(&mut self.sorgente, s, s.etichetta());
-                }
-            });
-        if self.su_foglio() {
-            // Sul foglio la carta è già tagliata: del rotolo non serve niente,
-            // serve il formato per disegnare l'anteprima e per l'avviso se la
-            // pagina non ci entra, o per ridurla se l'utente lo chiede.
-            egui::ComboBox::from_id_salt("foglio-formato")
-                .selected_text(self.foglio.etichetta())
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    let letto = self.foglio_da_stampante();
-                    if ui
-                        .selectable_label(
-                            self.foglio.scelta == SceltaFoglio::Stampante,
-                            "Dalla stampante",
-                        )
-                        .clicked()
-                    {
-                        self.foglio.scelta = SceltaFoglio::Stampante;
-                        self.foglio.aggiorna_da_stampante(letto);
-                    }
-                    ui.separator();
-                    for f in foglio::FORMATI {
-                        if ui
-                            .selectable_label(
-                                self.foglio.scelta == SceltaFoglio::Iso(f),
-                                f.etichetta(),
-                            )
-                            .clicked()
-                        {
-                            self.foglio = Foglio::iso(f, !self.foglio.verticale());
-                        }
-                    }
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.foglio.scelta == SceltaFoglio::Mano, "Personalizzato")
-                        .clicked()
-                    {
-                        self.foglio.scelta = SceltaFoglio::Mano;
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "Formato del foglio caricato: l'anteprima lo disegna e avvisa se la pagina non entra",
-                );
-            match self.foglio.scelta {
-                SceltaFoglio::Iso(_) => {
-                    ui.horizontal(|ui| {
-                        let verticale = self.foglio.verticale();
-                        if ui.selectable_label(verticale, "Verticale").clicked() && !verticale {
-                            self.foglio.ruota();
-                        }
-                        if ui.selectable_label(!verticale, "Orizzontale").clicked() && verticale {
-                            self.foglio.ruota();
-                        }
-                    });
-                }
-                SceltaFoglio::Mano => {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.foglio.larghezza_mm)
-                                .range(100.0..=1500.0)
-                                .speed(1.0)
-                                .suffix(" mm"),
-                        );
-                        ui.label("×");
-                        ui.add(
-                            egui::DragValue::new(&mut self.foglio.altezza_mm)
-                                .range(100.0..=1500.0)
-                                .speed(1.0)
-                                .suffix(" mm"),
-                        );
-                    });
-                }
-                SceltaFoglio::Stampante => {
-                    let nota = match self.foglio_da_stampante() {
-                        Some(_) => "Misure lette dalla stampante: aggiorna con Aggiorna stato",
-                        None => "La stampante non dichiara le misure del foglio: l'anteprima usa l'ultimo formato noto",
-                    };
-                    ui.colored_label(Color32::GRAY, nota);
-                }
-            }
-            ui.checkbox(&mut self.adatta_foglio, "Adatta all'area stampabile")
-                .on_hover_text("Riduce solo le pagine troppo grandi, mantenendo le proporzioni. Riserva 5 mm per lato e 22 mm sul lato d'entrata; la scala del disegno cambia");
-            if self.adatta_foglio {
-                let (corto, lungo) = self.foglio.area_utile();
-                ui.label(RichText::new(format!("Area utile: {corto:.0} × {lungo:.0} mm")).small());
-                ui.label(RichText::new("PostScript, HP-GL/2 e TIFF multipagina non supportano l'adattamento").small());
-            }
-        } else {
-            egui::ComboBox::from_id_salt("rotolo")
-                .selected_text(
-                    LARGHEZZE_ROTOLO
-                        .iter()
-                        .find(|(_, mm)| *mm == self.larghezza_rotolo)
-                        .map(|(n, _)| *n)
-                        .unwrap_or("?"),
-                )
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    for (n, mm) in LARGHEZZE_ROTOLO {
-                        ui.selectable_value(&mut self.larghezza_rotolo, mm, n);
-                    }
-                })
-                .response
-                .on_hover_text(
-                    "Fallback manuale: vale solo se la stampante non dice che rotolo ha caricato",
-                );
-            match &self.larghezza_rilevata {
-                Some((nome, mm)) => {
-                    ui.colored_label(
-                        Color32::DARK_GREEN,
-                        format!("Rotolo rilevato ({nome}): {mm:.0} mm — anteprima su questo"),
-                    );
-                }
-                None => {
-                    let nota = match &self.stato_stampante {
-                        Some(Ok(_)) => "Rotolo non rilevato (il suo ingresso non dichiara la larghezza): uso il fallback manuale",
-                        Some(Err(_)) | None => "Rotolo non rilevato: uso il fallback manuale",
-                    };
-                    ui.colored_label(Color32::GRAY, nota);
-                }
-            }
-        }
-
-        ui.add_space(6.0);
-        sezione(ui, "ALLINEAMENTO");
-        let escluso = self
-            .selezionato
-            .and_then(|i| self.documenti.get(i))
-            .is_some_and(|d| !impagina::impaginabile(d.info.formato));
-        ui.add_enabled_ui(!escluso && !self.nesting_attivo() && !self.su_foglio(), |ui| {
-            ui.horizontal(|ui| {
-                for a in Allineamento::TUTTI {
-                    ui.selectable_value(&mut self.allineamento, a, a.etichetta());
-                }
-            })
-            .response
-            .on_hover_text("Posizione sul rotolo del contenuto più stretto della carta. Con Centro e Destra IQClock manda una pagina larga quanto il rotolo meno i margini e la ruota da sé quando conviene");
-        });
-        if escluso {
-            ui.label(RichText::new("PostScript e HP-GL/2 partono così come sono: l'allineamento non si applica").small());
-        }
-        if self.nesting_attivo() {
-            ui.label(RichText::new("Nesting attivo: l'allineamento non si applica").small());
-        }
-        if self.su_foglio() {
-            ui.label(RichText::new("Con il foglio singolo l'allineamento non si applica").small());
-        }
-        if !self.su_foglio() && (self.allineamento != Allineamento::Sinistra || self.nesting) {
-            ui.horizontal(|ui| {
-                ui.label("Margine");
-                ui.add(egui::DragValue::new(&mut self.config.margine_mm).range(impagina::MARGINE_MIN_MM..=50.0).speed(0.5).suffix(" mm"))
-            })
-            .response
-            .on_hover_text("Bordo non stampabile per lato: la pagina mandata è larga quanto il rotolo meno questo margine sui due lati");
-        }
-
-        ui.add_space(6.0);
-        sezione(ui, "NESTING");
-        ui.add_enabled_ui(!self.su_foglio(), |ui| {
-            ui.checkbox(&mut self.nesting, "Nesting")
-                .on_hover_text("Mette più file sullo stesso foglio, un job per foglio; PostScript e HP-GL/2 partono da soli");
-        });
-        if self.su_foglio() {
-            ui.label(RichText::new("Con il foglio singolo il nesting non si applica").small());
-        }
-        if self.nesting_attivo() {
-            ui.checkbox(&mut self.nesting_ruota, "Ruota i pezzi")
-                .on_hover_text("Sdraiato il lato lungo va lungo il rotolo: consuma meno carta");
-            ui.horizontal(|ui| {
-                ui.label("Distanza");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.nesting_distanza_mm)
-                        .range(0.0..=50.0)
-                        .speed(0.5)
-                        .suffix(" mm"),
-                );
-            })
-            .response
-            .on_hover_text("Spazio tra i pezzi e tra le file");
-
-            // Le copie sono del pezzo: si scelgono qui, con l'anteprima dei
-            // fogli sott'occhio, e sono le stesse della sezione COPIE del file.
-            ui.add_space(4.0);
-            ui.label(RichText::new("Copie per pezzo").small().strong())
-                .on_hover_text("Quante volte ogni file entra nei fogli: l'anteprima si aggiorna");
-            let annidabili: Vec<usize> = self
-                .documenti
-                .iter()
-                .enumerate()
-                .filter(|(_, d)| nesting::annidabile(d.info.formato))
-                .map(|(i, _)| i)
-                .collect();
-            if annidabili.is_empty() {
-                ui.label(RichText::new("Nessun PDF o immagine in coda").small());
-            }
-            let mut da_selezionare = None;
-            for i in annidabili {
-                let nome_breve = (ui.available_width() - 58.0).max(60.0);
+                sezione(ui, t.sezione_stampante);
                 ui.horizontal(|ui| {
-                    let d = &mut self.documenti[i];
-                    let altezza = ui.text_style_height(&TextStyle::Small);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(nome_breve, altezza),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            let etichetta = ui
-                                .add(egui::Label::new(RichText::new(&d.nome).small()).truncate());
-                            if etichetta.clicked() {
-                                da_selezionare = Some(i);
-                            }
-                            etichetta.on_hover_text(format!("{}: {} copie", d.nome, d.copie));
-                        },
-                    );
-                    ui.add(egui::DragValue::new(&mut d.copie).range(1..=999));
+                    ui.add(egui::TextEdit::singleline(&mut self.config.host).desired_width(130.0));
+                    ui.label(":");
+                    ui.add(egui::DragValue::new(&mut self.config.porta));
                 });
-            }
-            if let Some(i) = da_selezionare {
-                self.selezionato = Some(i);
-            }
-        }
-
-        ui.add_space(6.0);
-        sezione(ui, "COLORE");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.scala_di_grigi, false, "Colore");
-            ui.selectable_value(&mut self.scala_di_grigi, true, "Scala di grigi");
-        });
-
-        ui.add_space(6.0);
-        sezione(ui, "TAGLIERINA");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.taglierina, None, "Stampante");
-            ui.selectable_value(&mut self.taglierina, Some(true), "Sì");
-            ui.selectable_value(&mut self.taglierina, Some(false), "No");
-        })
-        .response
-        .on_hover_text("CUTTER non è nel manuale PJL: verificare che la T2600 lo rispetti");
-
-        ui.add_space(6.0);
-        sezione(ui, "FINITURA");
-        ui.checkbox(&mut self.cornice, "Cornice di taglio")
-            .on_hover_text("Linea continua attorno al contenuto: il foglio cresce di distanza più spessore per lato");
-        if self.cornice {
-            // Una riga per misura: affiancate non starebbero nella colonna.
-            ui.horizontal(|ui| {
-                ui.label("Distanza");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.cornice_distanza_mm)
-                        .range(0.0..=50.0)
-                        .speed(0.5)
-                        .suffix(" mm"),
-                );
-            })
-            .response
-            .on_hover_text("Dalla linea al bordo del contenuto");
-            ui.horizontal(|ui| {
-                ui.label("Spessore");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.cornice_spessore_mm)
-                        .range(0.1..=5.0)
-                        .speed(0.05)
-                        .suffix(" mm"),
-                );
-            })
-            .response
-            .on_hover_text("Spessore della linea stampata");
-            if let Some(i) = self.selezionato
-                && !lavorazione::lavorabile(self.documenti[i].info.formato)
-            {
-                ui.label(
-                    RichText::new("PostScript e HP-GL/2 partono così come sono: la cornice non si applica")
-                        .small(),
-                );
-            }
-        }
-        // La cornice è un'opzione di finitura globale ma viaggia nella
-        // lavorazione di ogni documento (anteprima, impaginazione e nesting la
-        // trattano per pezzo): qui si allineano quelli già in lista.
-        let cornice = self.cornice.then_some(self.cornice_attuale());
-        let area_foglio = self.area_foglio_attiva();
-        for d in &mut self.documenti {
-            d.lavorazione.cornice = cornice;
-            d.lavorazione.area_foglio_mm =
-                area_foglio.filter(|_| lavorazione::lavorabile(d.info.formato));
-        }
-
-        if let Some(i) = self.selezionato {
-            ui.add_space(6.0);
-            sezione(ui, "COPIE");
-            {
-                let d = &mut self.documenti[i];
                 ui.horizontal(|ui| {
-                    if ui.button("−").clicked() && d.copie > 1 {
-                        d.copie -= 1;
+                    if ui.button(t.aggiorna_stato).clicked() {
+                        self.verifica_stampante(ui.ctx());
                     }
-                    ui.add(egui::DragValue::new(&mut d.copie).range(1..=999));
-                    if ui.button("+").clicked() {
-                        d.copie += 1;
+                    if self.verifica_in_corso {
+                        ui.spinner();
                     }
                 });
-            }
+                match &self.stato_stampante {
+                    Some(Ok(s)) => {
+                        if let Some(m) = &s.modello {
+                            ui.label(RichText::new(m).strong());
+                        }
+                        let colore = if s.ok() { Color32::DARK_GREEN } else { ARANCIO };
+                        ui.colored_label(colore, s.descrizione());
+                        for i in &s.ingressi {
+                            let colore = if i.pronto() {
+                                Color32::DARK_GREEN
+                            } else {
+                                Color32::GRAY
+                            };
+                            let nome = match i.nome.as_str() {
+                                "ROLL" => t.ingresso_rotolo,
+                                "MANUAL_FEED" => t.foglio_singolo,
+                                n => n,
+                            };
+                            ui.colored_label(colore, format!("{nome}: {}", i.descrizione_lunga()));
+                        }
+                        if let Some((testo, colore)) = self.attesa_foglio_testo() {
+                            ui.colored_label(colore, testo);
+                        }
+                        for c in &s.cartucce {
+                            barra_inchiostro(ui, c);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::RED, e);
+                    }
+                    None => {}
+                }
 
-            ui.add_space(6.0);
-            sezione(ui, "SCALA");
-            if !lavorazione::lavorabile(self.documenti[i].info.formato) {
-                ui.label(
-                    RichText::new(
-                        "PostScript e HP-GL/2 partono così come sono: la scala non si applica",
-                    )
-                    .small(),
-                );
-            } else {
-                // Misure originali: il lock delle proporzioni non deve ereditare una scala che deforma.
-                let prima = self.documenti[i].info.mm;
-                let d = &mut self.documenti[i];
-                let mut modo = ModoScala::di(&d.lavorazione.scala);
-                egui::ComboBox::from_id_salt("scala-modo")
-                    .selected_text(modo.etichetta())
+                ui.separator();
+                sezione(ui, t.sezione_carta);
+                egui::ComboBox::from_id_salt("sorgente")
+                    .selected_text(self.sorgente.etichetta())
                     .width(200.0)
                     .show_ui(ui, |ui| {
-                        for m in ModoScala::TUTTI {
-                            ui.selectable_value(&mut modo, m, m.etichetta());
+                        for s in Sorgente::TUTTE {
+                            ui.selectable_value(&mut self.sorgente, s, s.etichetta());
                         }
                     });
-                if modo != ModoScala::di(&d.lavorazione.scala) {
-                    d.lavorazione.scala = match modo {
-                        ModoScala::Originale => Scala::Originale,
-                        ModoScala::Formato => Scala::Formato(FormatoIso::A3),
-                        ModoScala::Percentuale => Scala::Percentuale { x: 100.0, y: 100.0 },
-                        ModoScala::Misura => {
-                            let (l, a) = prima.unwrap_or((210.0, 297.0));
-                            Scala::Misura {
-                                larghezza_mm: l,
-                                altezza_mm: a,
-                                proporzioni: d.blocca_proporzioni,
+                if self.su_foglio() {
+                    // Sul foglio la carta è già tagliata: del rotolo non serve niente,
+                    // serve il formato per disegnare l'anteprima e per l'avviso se la
+                    // pagina non ci entra, o per ridurla se l'utente lo chiede.
+                    egui::ComboBox::from_id_salt("foglio-formato")
+                        .selected_text(self.foglio.etichetta())
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            let letto = self.foglio_da_stampante();
+                            if ui
+                                .selectable_label(
+                                    self.foglio.scelta == SceltaFoglio::Stampante,
+                                    t.dalla_stampante,
+                                )
+                                .clicked()
+                            {
+                                self.foglio.scelta = SceltaFoglio::Stampante;
+                                self.foglio.aggiorna_da_stampante(letto);
                             }
-                        }
-                    };
-                }
-                let blocco = d.blocca_proporzioni;
-                let (rapporto_l, rapporto_a) = prima.unwrap_or((210.0, 297.0));
-                let rapporto = if rapporto_l > 0.0 && rapporto_a > 0.0 {
-                    rapporto_l / rapporto_a
-                } else {
-                    210.0 / 297.0
-                };
-                let ((min_l, min_a), (max_l, max_a)) =
-                    lavorazione::limiti_mm(rapporto_l.max(1.0), rapporto_a.max(1.0));
-                match &mut d.lavorazione.scala {
-                    Scala::Originale => {}
-                    Scala::Formato(formato) => {
-                        egui::ComboBox::from_id_salt("scala-formato")
-                            .selected_text(formato.etichetta())
-                            .width(100.0)
-                            .show_ui(ui, |ui| {
-                                for f in FormatoIso::TUTTI {
-                                    ui.selectable_value(formato, f, f.etichetta());
+                            ui.separator();
+                            for f in foglio::FORMATI {
+                                if ui
+                                    .selectable_label(
+                                        self.foglio.scelta == SceltaFoglio::Iso(f),
+                                        f.etichetta(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.foglio = Foglio::iso(f, !self.foglio.verticale());
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    self.foglio.scelta == SceltaFoglio::Mano,
+                                    t.personalizzato,
+                                )
+                                .clicked()
+                            {
+                                self.foglio.scelta = SceltaFoglio::Mano;
+                            }
+                        })
+                        .response
+                        .on_hover_text(t.suggerimento_formato_foglio);
+                    match self.foglio.scelta {
+                        SceltaFoglio::Iso(_) => {
+                            ui.horizontal(|ui| {
+                                let verticale = self.foglio.verticale();
+                                if ui.selectable_label(verticale, t.verticale).clicked()
+                                    && !verticale
+                                {
+                                    self.foglio.ruota();
+                                }
+                                if ui.selectable_label(!verticale, t.orizzontale).clicked()
+                                    && verticale
+                                {
+                                    self.foglio.ruota();
                                 }
                             });
-                    }
-                    Scala::Percentuale { x, y } => {
-                        ui.horizontal(|ui| {
-                            ui.label("Percentuale");
-                            let mut nuovo_x = *x;
-                            let cambiata = ui
-                                .add(
-                                    egui::DragValue::new(&mut nuovo_x)
-                                        .range(1.0..=1000.0)
+                        }
+                        SceltaFoglio::Mano => {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.foglio.larghezza_mm)
+                                        .range(100.0..=1500.0)
                                         .speed(1.0)
-                                        .suffix(" %"),
-                                )
-                                .changed();
-                            if cambiata {
-                                *x = nuovo_x;
-                                if blocco {
-                                    *y = nuovo_x;
-                                }
-                            }
-                            if !blocco {
+                                        .suffix(" mm"),
+                                );
                                 ui.label("×");
                                 ui.add(
-                                    egui::DragValue::new(y)
-                                        .range(1.0..=1000.0)
+                                    egui::DragValue::new(&mut self.foglio.altezza_mm)
+                                        .range(100.0..=1500.0)
                                         .speed(1.0)
-                                        .suffix(" %"),
+                                        .suffix(" mm"),
                                 );
+                            });
+                        }
+                        SceltaFoglio::Stampante => {
+                            let nota = match self.foglio_da_stampante() {
+                                Some(_) => t.misure_lette_dalla_stampante,
+                                None => t.misure_foglio_non_dichiarate,
+                            };
+                            ui.colored_label(Color32::GRAY, nota);
+                        }
+                    }
+                    ui.checkbox(&mut self.adatta_foglio, t.adatta_area_stampabile)
+                        .on_hover_text(t.suggerimento_adatta);
+                    if self.adatta_foglio {
+                        let (corto, lungo) = self.foglio.area_utile();
+                        ui.label(RichText::new((t.area_utile)(corto, lungo)).small());
+                        ui.label(RichText::new(t.adattamento_non_per_formati).small());
+                    }
+                } else {
+                    egui::ComboBox::from_id_salt("rotolo")
+                        .selected_text(
+                            LARGHEZZE_ROTOLO
+                                .iter()
+                                .find(|(_, mm)| *mm == self.larghezza_rotolo)
+                                .map(|(n, _)| *n)
+                                .unwrap_or("?"),
+                        )
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for (n, mm) in LARGHEZZE_ROTOLO {
+                                ui.selectable_value(&mut self.larghezza_rotolo, mm, n);
+                            }
+                        })
+                        .response
+                        .on_hover_text(t.suggerimento_rotolo_manuale);
+                    match &self.larghezza_rilevata {
+                        Some((nome, mm)) => {
+                            ui.colored_label(Color32::DARK_GREEN, (t.rotolo_rilevato)(nome, *mm));
+                        }
+                        None => {
+                            let nota = match &self.stato_stampante {
+                                Some(Ok(_)) => t.rotolo_non_rilevato_ingresso,
+                                Some(Err(_)) | None => t.rotolo_non_rilevato,
+                            };
+                            ui.colored_label(Color32::GRAY, nota);
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                sezione(ui, t.sezione_allineamento);
+                let escluso = self
+                    .selezionato
+                    .and_then(|i| self.documenti.get(i))
+                    .is_some_and(|d| !impagina::impaginabile(d.info.formato));
+                ui.add_enabled_ui(
+                    !escluso && !self.nesting_attivo() && !self.su_foglio(),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            for a in Allineamento::TUTTI {
+                                ui.selectable_value(&mut self.allineamento, a, a.etichetta());
+                            }
+                        })
+                        .response
+                        .on_hover_text(t.suggerimento_allineamento);
+                    },
+                );
+                if escluso {
+                    ui.label(RichText::new(t.allineamento_ps).small());
+                }
+                if self.nesting_attivo() {
+                    ui.label(RichText::new(t.allineamento_con_nesting).small());
+                }
+                if self.su_foglio() {
+                    ui.label(RichText::new(t.allineamento_con_foglio).small());
+                }
+                if !self.su_foglio()
+                    && (self.allineamento != Allineamento::Sinistra || self.nesting)
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(t.margine);
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.margine_mm)
+                                .range(impagina::MARGINE_MIN_MM..=50.0)
+                                .speed(0.5)
+                                .suffix(" mm"),
+                        )
+                    })
+                    .response
+                    .on_hover_text(t.suggerimento_margine);
+                }
+
+                ui.add_space(6.0);
+                sezione(ui, t.sezione_nesting);
+                ui.add_enabled_ui(!self.su_foglio(), |ui| {
+                    ui.checkbox(&mut self.nesting, t.nesting)
+                        .on_hover_text(t.suggerimento_nesting);
+                });
+                if self.su_foglio() {
+                    ui.label(RichText::new(t.nesting_con_foglio).small());
+                }
+                if self.nesting_attivo() {
+                    ui.checkbox(&mut self.nesting_ruota, t.ruota_pezzi)
+                        .on_hover_text(t.suggerimento_ruota_pezzi);
+                    ui.horizontal(|ui| {
+                        ui.label(t.distanza);
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.nesting_distanza_mm)
+                                .range(0.0..=50.0)
+                                .speed(0.5)
+                                .suffix(" mm"),
+                        );
+                    })
+                    .response
+                    .on_hover_text(t.suggerimento_distanza_pezzi);
+
+                    // Le copie sono del pezzo: si scelgono qui, con l'anteprima dei
+                    // fogli sott'occhio, e sono le stesse della sezione COPIE del file.
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t.copie_per_pezzo).small().strong())
+                        .on_hover_text(t.suggerimento_copie_per_pezzo);
+                    let annidabili: Vec<usize> = self
+                        .documenti
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| nesting::annidabile(d.info.formato))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if annidabili.is_empty() {
+                        ui.label(RichText::new(t.nessun_pdf_o_immagine).small());
+                    }
+                    let mut da_selezionare = None;
+                    for i in annidabili {
+                        let nome_breve = (ui.available_width() - 58.0).max(60.0);
+                        ui.horizontal(|ui| {
+                            let d = &mut self.documenti[i];
+                            let altezza = ui.text_style_height(&TextStyle::Small);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(nome_breve, altezza),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let etichetta = ui.add(
+                                        egui::Label::new(RichText::new(&d.nome).small()).truncate(),
+                                    );
+                                    if etichetta.clicked() {
+                                        da_selezionare = Some(i);
+                                    }
+                                    etichetta.on_hover_text((t.nome_e_copie)(&d.nome, d.copie));
+                                },
+                            );
+                            ui.add(egui::DragValue::new(&mut d.copie).range(1..=999));
+                        });
+                    }
+                    if let Some(i) = da_selezionare {
+                        self.selezionato = Some(i);
+                    }
+                }
+
+                ui.add_space(6.0);
+                sezione(ui, t.sezione_colore);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.scala_di_grigi, false, t.colore);
+                    ui.selectable_value(&mut self.scala_di_grigi, true, t.scala_di_grigi);
+                });
+
+                ui.add_space(6.0);
+                sezione(ui, t.sezione_taglierina);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.taglierina, None, t.taglierina_stampante);
+                    ui.selectable_value(&mut self.taglierina, Some(true), t.si);
+                    ui.selectable_value(&mut self.taglierina, Some(false), t.no);
+                })
+                .response
+                .on_hover_text(t.suggerimento_taglierina);
+
+                ui.add_space(6.0);
+                sezione(ui, t.sezione_finitura);
+                ui.checkbox(&mut self.cornice, t.cornice_di_taglio)
+                    .on_hover_text(t.suggerimento_cornice);
+                if self.cornice {
+                    // Una riga per misura: affiancate non starebbero nella colonna.
+                    ui.horizontal(|ui| {
+                        ui.label(t.distanza);
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.cornice_distanza_mm)
+                                .range(0.0..=50.0)
+                                .speed(0.5)
+                                .suffix(" mm"),
+                        );
+                    })
+                    .response
+                    .on_hover_text(t.suggerimento_distanza_cornice);
+                    ui.horizontal(|ui| {
+                        ui.label(t.spessore);
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.cornice_spessore_mm)
+                                .range(0.1..=5.0)
+                                .speed(0.05)
+                                .suffix(" mm"),
+                        );
+                    })
+                    .response
+                    .on_hover_text(t.suggerimento_spessore);
+                    if let Some(i) = self.selezionato
+                        && !lavorazione::lavorabile(self.documenti[i].info.formato)
+                    {
+                        ui.label(RichText::new(t.cornice_ps).small());
+                    }
+                }
+                // La cornice è un'opzione di finitura globale ma viaggia nella
+                // lavorazione di ogni documento (anteprima, impaginazione e nesting la
+                // trattano per pezzo): qui si allineano quelli già in lista.
+                let cornice = self.cornice.then_some(self.cornice_attuale());
+                let area_foglio = self.area_foglio_attiva();
+                for d in &mut self.documenti {
+                    d.lavorazione.cornice = cornice;
+                    d.lavorazione.area_foglio_mm =
+                        area_foglio.filter(|_| lavorazione::lavorabile(d.info.formato));
+                }
+
+                if let Some(i) = self.selezionato {
+                    ui.add_space(6.0);
+                    sezione(ui, t.sezione_copie);
+                    {
+                        let d = &mut self.documenti[i];
+                        ui.horizontal(|ui| {
+                            if ui.button("−").clicked() && d.copie > 1 {
+                                d.copie -= 1;
+                            }
+                            ui.add(egui::DragValue::new(&mut d.copie).range(1..=999));
+                            if ui.button("+").clicked() {
+                                d.copie += 1;
                             }
                         });
                     }
-                    Scala::Misura { larghezza_mm, altezza_mm, proporzioni } => {
-                        *proporzioni = blocco;
-                        let (vecchia_l, vecchia_a) = (*larghezza_mm, *altezza_mm);
-                        ui.horizontal(|ui| {
-                            ui.label("Misura");
-                            ui.add(
-                                egui::DragValue::new(larghezza_mm)
-                                    .range(min_l..=max_l)
-                                    .speed(1.0)
-                                    .suffix(" mm"),
-                            );
-                            ui.label("×");
-                            ui.add(
-                                egui::DragValue::new(altezza_mm)
-                                    .range(min_a..=max_a)
-                                    .speed(1.0)
-                                    .suffix(" mm"),
-                            );
-                        });
-                        if blocco {
-                            if *larghezza_mm != vecchia_l {
-                                *altezza_mm = *larghezza_mm / rapporto;
-                            } else if *altezza_mm != vecchia_a {
-                                *larghezza_mm = *altezza_mm * rapporto;
+
+                    ui.add_space(6.0);
+                    sezione(ui, t.sezione_scala);
+                    if !lavorazione::lavorabile(self.documenti[i].info.formato) {
+                        ui.label(RichText::new(t.scala_ps).small());
+                    } else {
+                        // Misure originali: il lock delle proporzioni non deve ereditare una scala che deforma.
+                        let prima = self.documenti[i].info.mm;
+                        let d = &mut self.documenti[i];
+                        let mut modo = ModoScala::di(&d.lavorazione.scala);
+                        egui::ComboBox::from_id_salt("scala-modo")
+                            .selected_text(modo.etichetta())
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for m in ModoScala::TUTTI {
+                                    ui.selectable_value(&mut modo, m, m.etichetta());
+                                }
+                            });
+                        if modo != ModoScala::di(&d.lavorazione.scala) {
+                            d.lavorazione.scala = match modo {
+                                ModoScala::Originale => Scala::Originale,
+                                ModoScala::Formato => Scala::Formato(FormatoIso::A3),
+                                ModoScala::Percentuale => Scala::Percentuale { x: 100.0, y: 100.0 },
+                                ModoScala::Misura => {
+                                    let (l, a) = prima.unwrap_or((210.0, 297.0));
+                                    Scala::Misura {
+                                        larghezza_mm: l,
+                                        altezza_mm: a,
+                                        proporzioni: d.blocca_proporzioni,
+                                    }
+                                }
+                            };
+                        }
+                        let blocco = d.blocca_proporzioni;
+                        let (rapporto_l, rapporto_a) = prima.unwrap_or((210.0, 297.0));
+                        let rapporto = if rapporto_l > 0.0 && rapporto_a > 0.0 {
+                            rapporto_l / rapporto_a
+                        } else {
+                            210.0 / 297.0
+                        };
+                        let ((min_l, min_a), (max_l, max_a)) =
+                            lavorazione::limiti_mm(rapporto_l.max(1.0), rapporto_a.max(1.0));
+                        match &mut d.lavorazione.scala {
+                            Scala::Originale => {}
+                            Scala::Formato(formato) => {
+                                egui::ComboBox::from_id_salt("scala-formato")
+                                    .selected_text(formato.etichetta())
+                                    .width(100.0)
+                                    .show_ui(ui, |ui| {
+                                        for f in FormatoIso::TUTTI {
+                                            ui.selectable_value(formato, f, f.etichetta());
+                                        }
+                                    });
+                            }
+                            Scala::Percentuale { x, y } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(t.percentuale);
+                                    let mut nuovo_x = *x;
+                                    let cambiata = ui
+                                        .add(
+                                            egui::DragValue::new(&mut nuovo_x)
+                                                .range(1.0..=1000.0)
+                                                .speed(1.0)
+                                                .suffix(" %"),
+                                        )
+                                        .changed();
+                                    if cambiata {
+                                        *x = nuovo_x;
+                                        if blocco {
+                                            *y = nuovo_x;
+                                        }
+                                    }
+                                    if !blocco {
+                                        ui.label("×");
+                                        ui.add(
+                                            egui::DragValue::new(y)
+                                                .range(1.0..=1000.0)
+                                                .speed(1.0)
+                                                .suffix(" %"),
+                                        );
+                                    }
+                                });
+                            }
+                            Scala::Misura {
+                                larghezza_mm,
+                                altezza_mm,
+                                proporzioni,
+                            } => {
+                                *proporzioni = blocco;
+                                let (vecchia_l, vecchia_a) = (*larghezza_mm, *altezza_mm);
+                                ui.horizontal(|ui| {
+                                    ui.label(t.misura);
+                                    ui.add(
+                                        egui::DragValue::new(larghezza_mm)
+                                            .range(min_l..=max_l)
+                                            .speed(1.0)
+                                            .suffix(" mm"),
+                                    );
+                                    ui.label("×");
+                                    ui.add(
+                                        egui::DragValue::new(altezza_mm)
+                                            .range(min_a..=max_a)
+                                            .speed(1.0)
+                                            .suffix(" mm"),
+                                    );
+                                });
+                                if blocco {
+                                    if *larghezza_mm != vecchia_l {
+                                        *altezza_mm = *larghezza_mm / rapporto;
+                                    } else if *altezza_mm != vecchia_a {
+                                        *larghezza_mm = *altezza_mm * rapporto;
+                                    }
+                                }
+                            }
+                        }
+                        let proporzioni_visibili =
+                            modo != ModoScala::Formato && modo != ModoScala::Originale;
+                        if proporzioni_visibili
+                            && ui
+                                .checkbox(&mut d.blocca_proporzioni, t.blocca_proporzioni)
+                                .changed()
+                        {
+                            let blocco = d.blocca_proporzioni;
+                            match &mut d.lavorazione.scala {
+                                Scala::Percentuale { x, y } if blocco => *y = *x,
+                                Scala::Misura { proporzioni, .. } => *proporzioni = blocco,
+                                _ => {}
+                            }
+                        }
+                        match d.uscita_mm() {
+                            Some((l, a)) => {
+                                ui.label((t.esce)(l, a, &file::formato_iso(l, a)));
+                            }
+                            None => {
+                                ui.label(t.esce_senza_misure);
                             }
                         }
                     }
                 }
-                let proporzioni_visibili =
-                    modo != ModoScala::Formato && modo != ModoScala::Originale;
-                if proporzioni_visibili
-                    && ui.checkbox(&mut d.blocca_proporzioni, "Blocca proporzioni").changed()
-                {
-                    let blocco = d.blocca_proporzioni;
-                    match &mut d.lavorazione.scala {
-                        Scala::Percentuale { x, y } if blocco => *y = *x,
-                        Scala::Misura { proporzioni, .. } => *proporzioni = blocco,
-                        _ => {}
-                    }
-                }
-                match d.uscita_mm() {
-                    Some((l, a)) => {
-                        ui.label(format!("Esce: {l:.0} × {a:.0} mm{}", file::formato_iso(l, a)));
-                    }
-                    None => {
-                        ui.label("Esce: misure non note");
-                    }
-                }
-            }
-        }
 
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new("Avanzate").show(ui, |ui| {
-            // La soglia sta qui finché non c'è la finestra impostazioni (#18).
-            ui.horizontal(|ui| {
-                ui.label("Avvisa sotto");
-                ui.add(
-                    egui::DragValue::new(&mut self.config.soglia_dpi)
-                        .range(50.0..=600.0)
-                        .speed(10.0)
-                        .suffix(" dpi"),
-                );
-            })
-            .response
-            .on_hover_text("Sotto questi DPI effettivi la miniatura e l'anteprima avvisano; la stampa non viene bloccata");
-            ui.separator();
-            ui.label("Righe @PJL aggiuntive:");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.extra_pjl)
-                    .hint_text("@PJL SET MIRROR=OFF")
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(3),
-            );
-            if let Some(i) = self.selezionato {
-                let d = &self.documenti[i];
-                let testo = String::from_utf8_lossy(&pjl::intestazione(&self.opzioni(d), d.info.formato))
-                    .replace('\x1b', "<ESC>")
-                    .replace('\r', "");
-                ui.label("Intestazione che verrà mandata:");
-                ui.label(RichText::new(testo).monospace().small());
-                if ui.button("Salva come .prn…").clicked() {
-                    self.salva_prn(i);
-                }
-            }
-        });
-        });
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new(t.avanzate)
+                    .id_salt("avanzate")
+                    .show(ui, |ui| {
+                        // Lingua e soglia stanno qui finché non c'è la finestra impostazioni (#18).
+                        ui.horizontal(|ui| {
+                            ui.label(t.lingua);
+                            let scelta = self.config.lingua;
+                            let nome = |s: SceltaLingua| match s {
+                                SceltaLingua::Auto => format!(
+                                    "{} ({})",
+                                    t.lingua_di_sistema,
+                                    Lingua::di_sistema().nome()
+                                ),
+                                SceltaLingua::Fissa(l) => l.nome().to_string(),
+                            };
+                            egui::ComboBox::from_id_salt("lingua")
+                                .selected_text(nome(scelta))
+                                .show_ui(ui, |ui| {
+                                    let scelte = std::iter::once(SceltaLingua::Auto)
+                                        .chain(Lingua::TUTTE.map(SceltaLingua::Fissa));
+                                    for s in scelte {
+                                        ui.selectable_value(&mut self.config.lingua, s, nome(s));
+                                    }
+                                });
+                            // La GUI rilegge i testi a ogni fotogramma: basta cambiare la
+                            // lingua attiva, senza riavviare.
+                            if self.config.lingua != scelta {
+                                testi::imposta_lingua(self.config.lingua.lingua());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(t.avvisa_sotto);
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.soglia_dpi)
+                                    .range(50.0..=600.0)
+                                    .speed(10.0)
+                                    .suffix(" dpi"),
+                            );
+                        })
+                        .response
+                        .on_hover_text(t.suggerimento_soglia_dpi);
+                        ui.separator();
+                        ui.label(t.righe_pjl);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.extra_pjl)
+                                .hint_text("@PJL SET MIRROR=OFF")
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(3),
+                        );
+                        if let Some(i) = self.selezionato {
+                            let d = &self.documenti[i];
+                            let testo = String::from_utf8_lossy(&pjl::intestazione(
+                                &self.opzioni(d),
+                                d.info.formato,
+                            ))
+                            .replace('\x1b', "<ESC>")
+                            .replace('\r', "");
+                            ui.label(t.intestazione_mandata);
+                            ui.label(RichText::new(testo).monospace().small());
+                            if ui.button(t.salva_prn).clicked() {
+                                self.salva_prn(i);
+                            }
+                        }
+                    });
+            });
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(10.0);
@@ -1622,7 +1670,7 @@ impl App {
                 .filter(|d| !matches!(d.stato, StatoJob::InInvio(_) | StatoJob::Inviato))
                 .count();
             let pulsante = egui::Button::new(
-                RichText::new("Stampa")
+                RichText::new(t.stampa)
                     .color(Color32::WHITE)
                     .text_style(stile(AZIONE)),
             )
@@ -1633,7 +1681,7 @@ impl App {
                 self.chiedi_e_stampa(ui.ctx());
             }
             if pronti > 1 {
-                ui.label(format!("{pronti} file da stampare"));
+                ui.label((t.file_da_stampare)(pronti));
             }
             // Pagine dei PDF in coda per formato, copie comprese.
             let mut formati = Vec::new();
@@ -1647,7 +1695,7 @@ impl App {
                 }
             }
             if !formati.is_empty() {
-                ui.label(format!("Totale: {}", file::etichetta_formati(&formati)));
+                ui.label((t.totale)(&file::etichetta_formati(&formati, t)));
             }
         });
     }
@@ -1697,7 +1745,7 @@ impl App {
                         }
                         if !d.info.formati_pagine.is_empty() {
                             ui.label(
-                                RichText::new(file::etichetta_formati(&d.info.formati_pagine))
+                                RichText::new(file::etichetta_formati(&d.info.formati_pagine, t()))
                                     .small(),
                             );
                         }
@@ -1715,9 +1763,9 @@ impl App {
                             // il resto del documento sia vettoriale.
                             None if d.info.formato == Formato::Pdf && !d.pagine.is_empty() => {
                                 let testo = if d.dpi_parziale {
-                                    format!("vettoriale finora (prime {PAGINE_DPI_MAX} pagine)")
+                                    (t().vettoriale_finora)(PAGINE_DPI_MAX)
                                 } else {
-                                    "vettoriale".to_string()
+                                    t().vettoriale.to_string()
                                 };
                                 ui.label(RichText::new(testo).small());
                             }
@@ -1739,10 +1787,10 @@ impl App {
                                 ui.add(egui::ProgressBar::new(*f).desired_height(6.0));
                             }
                             StatoJob::Inviato => {
-                                ui.colored_label(Color32::DARK_GREEN, "inviato");
+                                ui.colored_label(Color32::DARK_GREEN, t().inviato);
                             }
                             StatoJob::Errore(e) => {
-                                ui.colored_label(Color32::RED, "errore (dettagli col mouse)")
+                                ui.colored_label(Color32::RED, t().errore_dettagli)
                                     .on_hover_text(e);
                             }
                         }
@@ -1753,16 +1801,17 @@ impl App {
                     self.selezionato = Some(i);
                 }
                 r.context_menu(|ui| {
-                    if ui.button("Rimuovi").clicked() {
+                    if ui.button(t().rimuovi).clicked() {
                         da_togliere = Some(i);
                     }
                 });
                 ui.add_space(6.0);
             }
-            if ui.button("+ Aggiungi file…").clicked()
+            if ui.button(t().aggiungi_file).clicked()
                 && let Some(files) = rfd::FileDialog::new()
+                    .set_title(t().apri_file)
                     .add_filter(
-                        "Stampabili",
+                        t().filtro_stampabili,
                         &[
                             "pdf", "ps", "eps", "tif", "tiff", "jpg", "jpeg", "png", "plt", "hpgl",
                         ],
@@ -1798,7 +1847,7 @@ impl App {
             ui.painter().text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                "Trascina qui PDF, PNG, PostScript, TIFF, JPEG o HP-GL/2",
+                t().trascina_qui,
                 stile(RICHIAMO).resolve(ui.style()),
                 Color32::from_gray(110),
             );
@@ -1898,24 +1947,22 @@ impl App {
             })
             .collect();
         let ruotate_da_iqclock = d.pagine.iter().take(pagine_visibili).any(|p| p.ruotata);
-        let mut nota = format!("{} — {}", d.nome, d.info.dettagli);
+        let mut nota = format!("{} — {}", d.nome, d.info.dettagli());
         if d.info.pagine > pagine_visibili {
-            nota.push_str(&format!(" (mostrate {pagine_visibili})"));
+            nota.push_str(&(t().mostrate)(pagine_visibili));
         }
         let tolleranza = rotolo_mm + TOLLERANZA_MM;
         if let Some(errore) = &d.errore_anteprima {
             nota.push_str(&format!("\n{errore}"));
         } else if misure.iter().any(|(l, a, _)| l.min(*a) > tolleranza) {
-            nota.push_str("\nAttenzione: una pagina non entra nel rotolo, la stampante la ridimensionerà o taglierà");
+            nota.push_str(&format!("\n{}", t().pagina_fuori_rotolo));
         } else if misure.iter().any(|(_, a, r)| *r && *a > tolleranza) {
-            nota.push_str(
-                "\nLa stampante ruoterà di 90° le pagine segnate, per farle entrare nel rotolo",
-            );
+            nota.push_str(&format!("\n{}", t().ruota_per_entrare));
         } else if misure.iter().any(|(_, _, r)| *r) {
-            nota.push_str("\nLa stampante ruoterà di 90° le pagine segnate, per risparmiare carta");
+            nota.push_str(&format!("\n{}", t().ruota_per_risparmiare));
         }
         if ruotate_da_iqclock {
-            nota.push_str("\nIQClock ha ruotato di 90° le pagine segnate prima di allinearle, come farebbe la stampante");
+            nota.push_str(&format!("\n{}", t().ruotate_da_iqclock));
         }
         if let Some(dpi) = d.dpi
             && let Some(avviso) = dpi.avviso(self.config.soglia_dpi)
@@ -1926,7 +1973,8 @@ impl App {
         // detta: il resto del documento non è stato guardato.
         if d.dpi_parziale {
             nota.push_str(&format!(
-                "\nRisoluzione misurata solo sulle prime {PAGINE_DPI_MAX} pagine"
+                "\n{}",
+                (t().dpi_solo_prime_pagine)(PAGINE_DPI_MAX)
             ));
         }
         // Didascalia centrata che va a capo: con nomi lunghi o avvisi non
@@ -2062,13 +2110,13 @@ impl App {
         let misure: Vec<Option<(f64, f64)>> =
             (0..pagine_visibili).map(|n| d.mm_pagina(n)).collect();
         let mut nota = format!(
-            "{} — {}\n{} dall'ingresso manuale",
+            "{} — {}\n{}",
             d.nome,
-            d.info.dettagli,
-            foglio.etichetta()
+            d.info.dettagli(),
+            (t().dall_ingresso_manuale)(&foglio.etichetta())
         );
         if d.info.pagine > pagine_visibili {
-            nota.push_str(&format!(" (mostrate {pagine_visibili})"));
+            nota.push_str(&(t().mostrate)(pagine_visibili));
         }
         if let Some(errore) = &d.errore_anteprima {
             nota.push_str(&format!("\n{errore}"));
@@ -2077,21 +2125,20 @@ impl App {
                 .map(|n| {
                     let base = d.info.pagine_mm.get(n).copied().flatten().or(d.info.mm);
                     match base {
-                        Some((l, a)) => format!(
-                            "p. {}: {:.1}%",
+                        Some((l, a)) => (t().riduzione_pagina)(
                             n + 1,
-                            100.0 * d.lavorazione.riduzione_foglio(l, a)
+                            100.0 * d.lavorazione.riduzione_foglio(l, a),
                         ),
-                        None => format!("p. {}: misura ignota", n + 1),
+                        None => (t().pagina_senza_misura)(n + 1),
                     }
                 })
                 .collect();
             nota.push_str(&format!(
-                "\nAdattamento rispetto alla scala scelta — {}",
-                percentuali.join("; ")
+                "\n{}",
+                (t().adattamento_rispetto_alla_scala)(&percentuali.join("; "))
             ));
         } else if self.adatta_foglio {
-            nota.push_str("\nAdattamento non supportato per questo documento");
+            nota.push_str(&format!("\n{}", t().adattamento_non_supportato));
         }
         // La stampante non stampa una pagina sul foglio della stessa misura:
         // vuole 5 mm ai lati e 22 mm sul lato d'entrata, e finché non li ha
@@ -2100,10 +2147,7 @@ impl App {
             && let Some((l, a)) = misure.iter().flatten().copied().find(|&m| !foglio.entra(m))
         {
             let (min_l, min_a) = Foglio::foglio_minimo((l, a));
-            nota.push_str(&format!(
-                "\nAttenzione: la pagina {l:.0} × {a:.0} mm vuole un foglio di almeno {min_l:.0} × {min_a:.0} mm \
-                 (22 mm sul lato d'entrata e 5 mm ai lati): la stampante chiederà di caricarlo"
-            ));
+            nota.push_str(&format!("\n{}", (t().foglio_minimo)(l, a, min_l, min_a)));
         }
         if let Some(dpi) = d.dpi
             && let Some(avviso) = dpi.avviso(self.config.soglia_dpi)
@@ -2112,7 +2156,8 @@ impl App {
         }
         if d.dpi_parziale {
             nota.push_str(&format!(
-                "\nRisoluzione misurata solo sulle prime {PAGINE_DPI_MAX} pagine"
+                "\n{}",
+                (t().dpi_solo_prime_pagine)(PAGINE_DPI_MAX)
             ));
         }
         let mut testo = egui::text::LayoutJob::simple(
@@ -2256,9 +2301,9 @@ impl App {
                 area.center(),
                 Align2::CENTER_CENTER,
                 if singoli > 0 {
-                    format!("{singoli} documenti non annidabili: partono da soli")
+                    (t().non_annidabili)(singoli)
                 } else {
-                    "Aggiungi PDF o immagini per vedere il nesting".to_string()
+                    t().aggiungi_per_nesting.to_string()
                 },
                 stile(RICHIAMO).resolve(ui.style()),
                 Color32::from_gray(110),
@@ -2291,10 +2336,7 @@ impl App {
             ui.painter().text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                format!(
-                    "Nessun pezzo entra nel rotolo da {rotolo_mm:.0} mm\n{} documenti partono da soli",
-                    fuori.len() + singoli
-                ),
+                (t().nessun_pezzo_entra)(rotolo_mm, fuori.len() + singoli),
                 stile(RICHIAMO).resolve(ui.style()),
                 Color32::from_gray(110),
             );
@@ -2329,22 +2371,12 @@ impl App {
         let spazio = 6.0f32;
         let totale = altezza_fogli as f32 + spazio * fogli.len().saturating_sub(1) as f32;
         let margine_px = 30.0;
-        let mut nota = format!(
-            "{} pezzi, {:.2} m di carta (invece di {:.2} m senza nesting)",
-            disposti,
-            con / 1000.0,
-            senza / 1000.0
-        );
+        let mut nota = (t().riepilogo_nesting)(disposti, con / 1000.0, senza / 1000.0);
         if singoli > 0 {
-            nota.push_str(&format!(
-                "\n{singoli} documenti non annidabili: partono da soli"
-            ));
+            nota.push_str(&format!("\n{}", (t().non_annidabili)(singoli)));
         }
         if !fuori.is_empty() {
-            nota.push_str(&format!(
-                "\n{} documenti non entrano nel rotolo: partono da soli",
-                fuori.len()
-            ));
+            nota.push_str(&format!("\n{}", (t().non_entrano_nel_rotolo)(fuori.len())));
         }
         let mut testo = egui::text::LayoutJob::simple(
             nota,
@@ -2433,12 +2465,7 @@ impl App {
                 if risposta.clicked() {
                     da_selezionare = Some(d.id);
                 }
-                risposta.on_hover_text(format!(
-                    "{} · copia {} di {}",
-                    d.nome,
-                    posto.id.2 + 1,
-                    copie
-                ));
+                risposta.on_hover_text((t().copia_di)(&d.nome, posto.id.2 + 1, copie));
             }
             y += foglio.altezza as f32 * scala + spazio * scala;
         }
@@ -2456,14 +2483,17 @@ impl App {
 /// Riga "Magenta ▮▮▮▯ 13%" con barra colorata.
 fn barra_inchiostro(ui: &mut egui::Ui, c: &Cartuccia) {
     let colore = match c.colore {
-        Some("Ciano") => Color32::from_rgb(0x00, 0xA0, 0xE0),
-        Some("Magenta") => Color32::from_rgb(0xE0, 0x00, 0x80),
-        Some("Giallo") => Color32::from_rgb(0xF0, 0xD0, 0x00),
-        Some("Grigio") => Color32::GRAY,
+        Some(Inchiostro::Ciano) => Color32::from_rgb(0x00, 0xA0, 0xE0),
+        Some(Inchiostro::Magenta) => Color32::from_rgb(0xE0, 0x00, 0x80),
+        Some(Inchiostro::Giallo) => Color32::from_rgb(0xF0, 0xD0, 0x00),
+        Some(Inchiostro::Grigio) => Color32::GRAY,
         _ => Color32::from_gray(30),
     };
     ui.horizontal(|ui| {
-        let nome = c.colore.unwrap_or(&c.nome);
+        let nome = match c.colore {
+            Some(i) => i.nome(),
+            None => c.nome.as_str(),
+        };
         let dim = Vec2::new(120.0, ui.text_style_height(&TextStyle::Body));
         ui.allocate_ui_with_layout(dim, Layout::left_to_right(Align::Center), |ui| {
             ui.set_min_width(dim.x);
@@ -2631,28 +2661,20 @@ impl App {
         let mut scelta = None;
         let finestra = egui::Modal::new(egui::Id::unique("conferma_rotolo")).show(ctx, |ui| {
             ui.set_max_width(380.0);
-            ui.heading("Larghezza del rotolo");
+            ui.heading(t().larghezza_del_rotolo);
             ui.add_space(6.0);
             let testo = if self.nesting {
-                format!(
-                    "La stampante non ha comunicato la larghezza del rotolo: IQClock compone i fogli \
-                     su {:.0} mm, scelti a mano. Se è sbagliata i pezzi non entrano o la stampante li taglia.",
-                    self.larghezza_rotolo
-                )
+                (t().conferma_rotolo_nesting)(self.larghezza_rotolo)
             } else {
-                format!(
-                    "La stampante non ha comunicato la larghezza del rotolo: IQClock allinea le pagine su \
-                     {:.0} mm, scelti a mano. Se è sbagliata, la stampante le ridurrà o le taglierà.",
-                    self.larghezza_rotolo
-                )
+                (t().conferma_rotolo_allineamento)(self.larghezza_rotolo)
             };
             ui.label(testo);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(format!("Stampa su {:.0} mm", self.larghezza_rotolo)).clicked() {
+                if ui.button((t().stampa_su)(self.larghezza_rotolo)).clicked() {
                     scelta = Some(true);
                 }
-                if ui.button("Annulla").clicked() {
+                if ui.button(t().annulla).clicked() {
                     scelta = Some(false);
                 }
             });
@@ -2693,7 +2715,7 @@ impl App {
                 a as u32,
                 image::ColorType::Rgba8,
             ) {
-                eprintln!("foto non salvata: {e}");
+                eprintln!("{}", (t().foto_non_salvata)(&e.to_string()));
             }
             std::process::exit(0);
         });
@@ -2730,7 +2752,7 @@ impl eframe::App for App {
                 for a in &self.avvisi {
                     ui.colored_label(Color32::from_rgb(0xB0, 0x30, 0x30), a);
                 }
-                if ui.small_button("Chiudi").clicked() {
+                if ui.small_button(t().chiudi).clicked() {
                     self.avvisi.clear();
                 }
             });
@@ -2754,7 +2776,7 @@ impl eframe::App for App {
             p.text(
                 schermo.center(),
                 Align2::CENTER_CENTER,
-                "Rilascia per aggiungere",
+                t().trascina_rilascia,
                 stile(RILASCIO).resolve(ui.style()),
                 Color32::WHITE,
             );

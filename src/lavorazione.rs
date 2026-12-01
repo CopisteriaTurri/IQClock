@@ -28,6 +28,7 @@ use crate::nesting::{self, Contenuto, Nesting, Pezzo, Sorgente};
 use crate::pjl::Formato;
 use crate::png;
 use crate::risoluzione;
+use crate::testi::t;
 
 const MM_PT: f64 = 72.0 / 25.4;
 /// Fattori ammessi: sotto l'1% o sopra il 1000% la pagina non è più utile.
@@ -115,7 +116,7 @@ impl Scala {
     /// Etichetta breve: "Originale", "A3", "50 %", "500 × 700 mm".
     pub fn etichetta(&self) -> String {
         match *self {
-            Scala::Originale => "Originale".to_string(),
+            Scala::Originale => t().originale.to_string(),
             Scala::Formato(f) => f.etichetta().to_string(),
             Scala::Percentuale { x, y } if (x - y).abs() < 0.05 => {
                 format!("{} %", numero(x))
@@ -346,7 +347,7 @@ pub fn prepara(
             };
             let dest = FileTemporaneo::nuovo("pdf");
             std::fs::write(dest.percorso(), composto.dati)
-                .context("scrittura del PDF ridimensionato")?;
+                .context(t().scrittura_pdf_ridimensionato)?;
             Ok(Some((dest, Formato::Pdf)))
         }
         Formato::Jpeg | Formato::Tiff | Formato::Png => {
@@ -375,7 +376,7 @@ pub fn componi_pdf(
             }),
         );
     }
-    let mut doc = Document::load_mem(dati).context("apertura del PDF")?;
+    let mut doc = Document::load_mem(dati).context(t().apertura_pdf)?;
     // Senza lavorazioni qui c'è per forza un allineamento.
     if doc.is_encrypted()
         && lav.nulla()
@@ -392,18 +393,14 @@ pub fn componi_pdf(
         // caso resta il rifiuto, come prima.
         let pagine: Vec<ObjectId> = doc.get_pages().into_values().collect();
         if pagine.is_empty() {
-            bail!(
-                "PDF cifrato: non si può ridimensionare (pagine non leggibili); scegli originale"
-            );
+            bail!("{}", t().pdf_cifrato_pagine_illeggibili);
         }
         let cambierebbero = pagine
             .iter()
             .filter(|&&id| scala_pagina(&doc, id, lav).is_some())
             .count();
         if cambierebbero > 0 {
-            bail!(
-                "PDF cifrato: non si può ridimensionare ({cambierebbero} pagine cambierebbero misura); scegli originale"
-            );
+            bail!("{}", (t().pdf_cifrato_cambierebbero)(cambierebbero));
         }
         return match imp {
             Some(imp) => impagina::componi_pdf(dati, imp),
@@ -447,7 +444,7 @@ pub fn componi_pdf(
     compatibilita::applica(&mut doc)?;
     let mut out = Vec::new();
     doc.save_to(&mut out)
-        .context("scrittura del PDF ridimensionato")?;
+        .context(t().scrittura_pdf_ridimensionato)?;
     Ok(Some(impagina::PdfComposto {
         dati: out,
         posizioni,
@@ -825,7 +822,7 @@ pub fn componi_nesting(
     let mut pronti = Vec::new();
     for (foglio, dati) in fogli.iter().zip(composti) {
         let file = FileTemporaneo::nuovo("pdf");
-        std::fs::write(file.percorso(), dati).context("scrittura del foglio annidato")?;
+        std::fs::write(file.percorso(), dati).context(t().scrittura_foglio_annidato)?;
         let mut ids: Vec<u64> = foglio.posti.iter().map(|p| p.id.0).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -902,7 +899,7 @@ fn sorgente_nesting(d: &DaAnnidare) -> Result<Option<DocumentoNesting>> {
         }
         Formato::Jpeg | Formato::Tiff | Formato::Png => {
             let dpi = file::dpi_immagine(&d.percorso, d.formato);
-            let dimensioni = imagesize::size(&d.percorso).context("dimensioni dell'immagine")?;
+            let dimensioni = imagesize::size(&d.percorso).context(t().dimensioni_immagine)?;
             let (l, a) = (
                 dimensioni.width as f64 * 25.4 / dpi.0,
                 dimensioni.height as f64 * 25.4 / dpi.1,
@@ -947,9 +944,9 @@ fn sorgente_nesting(d: &DaAnnidare) -> Result<Option<DocumentoNesting>> {
 /// true se il TIFF contiene più pagine.
 fn tiff_multipagina(percorso: &Path) -> Result<bool> {
     let lettore = tiff::decoder::Decoder::new(std::io::BufReader::new(
-        std::fs::File::open(percorso).context("apertura del TIFF")?,
+        std::fs::File::open(percorso).context(t().apertura_tiff)?,
     ))
-    .context("lettura delle pagine del TIFF")?;
+    .context(t().lettura_pagine_tiff)?;
     Ok(lettore.more_images())
 }
 
@@ -958,14 +955,14 @@ fn rifiuto_tiff_multipagina(
     adatta_al_foglio: bool,
 ) -> Result<Option<&'static str>> {
     Ok(tiff_multipagina(percorso)?.then_some(if adatta_al_foglio {
-        "TIFF multipagina: adattamento al foglio non supportato; separa le pagine o disattiva l'adattamento"
+        t().tiff_multipagina_adattamento
     } else {
-        "TIFF multipagina: cornice e ricomposizione raster non supportate; nessuna pagina elaborata"
+        t().tiff_multipagina_ricomposizione
     }))
 }
 
 fn misure_immagine(percorso: &Path, dpi: (f64, f64)) -> Result<(f64, f64)> {
-    let dimensioni = imagesize::size(percorso).context("dimensioni dell'immagine")?;
+    let dimensioni = imagesize::size(percorso).context(t().dimensioni_immagine)?;
     Ok((
         dimensioni.width as f64 * 25.4 / dpi.0,
         dimensioni.height as f64 * 25.4 / dpi.1,

@@ -12,6 +12,7 @@ use crate::file::FileTemporaneo;
 use crate::lavorazione;
 use crate::pjl::{self, Formato, OpzioniJob};
 use crate::png;
+use crate::testi::t;
 
 const TIMEOUT_CONNESSIONE: Duration = Duration::from_secs(5);
 /// La stampante può rallentare la ricezione mentre elabora: timeout generoso.
@@ -20,11 +21,11 @@ const TIMEOUT_SCRITTURA: Duration = Duration::from_secs(120);
 fn connetti(host: &str, porta: u16) -> Result<TcpStream> {
     let indirizzo = (host, porta)
         .to_socket_addrs()
-        .with_context(|| format!("indirizzo non valido: {host}"))?
+        .with_context(|| (t().indirizzo_non_valido)(host))?
         .next()
-        .with_context(|| format!("nessun indirizzo per {host}"))?;
+        .with_context(|| (t().nessun_indirizzo)(host))?;
     TcpStream::connect_timeout(&indirizzo, TIMEOUT_CONNESSIONE)
-        .with_context(|| format!("stampante non raggiungibile su {indirizzo}"))
+        .with_context(|| (t().stampante_non_raggiungibile)(&indirizzo.to_string()))
 }
 
 /// File che parte davvero: i PNG diventano TIFF (la stampante non li legge,
@@ -42,7 +43,7 @@ fn da_mandare(
         &opz.lavorazione,
         opz.impaginazione.as_ref(),
     )
-    .context("preparazione del file")?
+    .context(t().preparazione_file)?
     {
         return Ok(Some(composto));
     }
@@ -112,7 +113,7 @@ pub fn invia(
     };
     let mut sock = connetti(host, porta)?;
     sock.set_write_timeout(Some(TIMEOUT_SCRITTURA))?;
-    scrivi_file(&mut sock, percorso, formato, opz, avanzamento).context("invio interrotto")?;
+    scrivi_file(&mut sock, percorso, formato, opz, avanzamento).context(t().invio_interrotto)?;
     // Chiude il lato di scrittura: per la stampante il job è finito.
     let _ = sock.shutdown(Shutdown::Write);
     Ok(())

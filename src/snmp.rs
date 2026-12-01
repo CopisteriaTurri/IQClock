@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
+use crate::testi::t;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Valore {
     Intero(i64),
@@ -110,7 +112,7 @@ impl<'a> Lettore<'a> {
     fn leggi(&mut self) -> Result<(u8, &'a [u8])> {
         let d = self.0;
         if d.len() < 2 {
-            bail!("risposta SNMP troncata");
+            bail!("{}", t().snmp_troncata);
         }
         let tag = d[0];
         let (lung, inizio) = if d[1] & 0x80 == 0 {
@@ -118,7 +120,7 @@ impl<'a> Lettore<'a> {
         } else {
             let n = (d[1] & 0x7F) as usize;
             if n == 0 || n > 4 || d.len() < 2 + n {
-                bail!("lunghezza BER non valida");
+                bail!("{}", t().ber_lunghezza_non_valida);
             }
             (
                 d[2..2 + n].iter().fold(0usize, |a, &b| a << 8 | b as usize),
@@ -126,16 +128,16 @@ impl<'a> Lettore<'a> {
             )
         };
         if d.len() < inizio + lung {
-            bail!("risposta SNMP troncata");
+            bail!("{}", t().snmp_troncata);
         }
         self.0 = &d[inizio + lung..];
         Ok((tag, &d[inizio..inizio + lung]))
     }
 
     fn atteso(&mut self, tag: u8) -> Result<&'a [u8]> {
-        let (t, c) = self.leggi()?;
-        if t != tag {
-            bail!("tag BER inatteso: {t:#04x} invece di {tag:#04x}");
+        let (letto, c) = self.leggi()?;
+        if letto != tag {
+            bail!("{}", (t().ber_tag_inatteso)(letto, tag));
         }
         Ok(c)
     }
@@ -172,7 +174,7 @@ fn decodifica_risposta(dati: &[u8], id_atteso: i32) -> Result<Vec<(Vec<u32>, Val
     msg.atteso(0x04)?; // comunità
     let mut pdu = Lettore(msg.atteso(0xA2)?);
     if decodifica_intero(pdu.atteso(0x02)?) != id_atteso as i64 {
-        bail!("risposta SNMP a un'altra richiesta");
+        bail!("{}", t().snmp_altra_richiesta);
     }
     let errore = decodifica_intero(pdu.atteso(0x02)?);
     pdu.atteso(0x02)?;
@@ -183,7 +185,7 @@ fn decodifica_risposta(dati: &[u8], id_atteso: i32) -> Result<Vec<(Vec<u32>, Val
         return Ok(out);
     }
     if errore != 0 {
-        bail!("errore SNMP {errore}");
+        bail!("{}", (t().snmp_errore)(errore));
     }
     while !lista.0.is_empty() {
         let mut vb = Lettore(lista.atteso(0x30)?);
@@ -218,7 +220,7 @@ impl Client {
         let indirizzo = (host, porta)
             .to_socket_addrs()?
             .next()
-            .with_context(|| format!("nessun indirizzo per {host}"))?;
+            .with_context(|| (t().nessun_indirizzo)(host))?;
         let sock = UdpSocket::bind(if indirizzo.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -247,7 +249,7 @@ impl Client {
                 }
             }
         }
-        bail!("nessuna risposta SNMP (stampante spenta o SNMP disattivato?)")
+        bail!("{}", t().nessuna_risposta_snmp)
     }
 
     pub fn get(&mut self, oids: &[Vec<u32>]) -> Result<Vec<(Vec<u32>, Valore)>> {

@@ -33,6 +33,7 @@ use crate::lavorazione::Cornice;
 use crate::pjl::Formato;
 use crate::png;
 use crate::rotazione::{self, TOLLERANZA_MM};
+use crate::testi::t;
 
 const MM_PT: f64 = 72.0 / 25.4;
 
@@ -53,18 +54,24 @@ impl Allineamento {
     ];
 
     pub fn etichetta(self) -> &'static str {
+        let t = t();
         match self {
-            Allineamento::Sinistra => "Sinistra",
-            Allineamento::Centro => "Centro",
-            Allineamento::Destra => "Destra",
+            Allineamento::Sinistra => t.sinistra,
+            Allineamento::Centro => t.centro,
+            Allineamento::Destra => t.destra,
         }
     }
 
-    /// Per la riga di comando: "sinistra", "centro", "destra".
+    /// Per la riga di comando: "sinistra", "centro", "destra". Le opzioni della
+    /// riga di comando non si traducono: valgono in ogni lingua.
     pub fn da_testo(testo: &str) -> Option<Self> {
-        Self::TUTTI
-            .into_iter()
-            .find(|a| a.etichetta().eq_ignore_ascii_case(testo))
+        let testo = testo.trim().to_ascii_lowercase();
+        match testo.as_str() {
+            "sinistra" => Some(Allineamento::Sinistra),
+            "centro" => Some(Allineamento::Centro),
+            "destra" => Some(Allineamento::Destra),
+            _ => None,
+        }
     }
 }
 
@@ -136,9 +143,9 @@ pub struct PdfComposto {
 /// Allarga alla parte stampabile del rotolo ogni pagina che ci entra. `None` se
 /// nessuna pagina cambia.
 pub fn componi_pdf(dati: &[u8], imp: &Impaginazione) -> Result<Option<PdfComposto>> {
-    let mut doc = lopdf::Document::load_mem(dati).context("apertura del PDF")?;
+    let mut doc = lopdf::Document::load_mem(dati).context(t().apertura_pdf)?;
     if doc.is_encrypted() {
-        bail!("PDF cifrato: non si può impaginare (scegli l'allineamento a sinistra)");
+        bail!("{}", t().pdf_cifrato_impaginazione);
     }
     let (cambiate, posizioni) = applica_pdf(&mut doc, imp)?;
     if !cambiate {
@@ -146,7 +153,7 @@ pub fn componi_pdf(dati: &[u8], imp: &Impaginazione) -> Result<Option<PdfCompost
     }
     let mut out = Vec::new();
     doc.save_to(&mut out)
-        .context("scrittura del PDF impaginato")?;
+        .context(t().scrittura_pdf_impaginato)?;
     Ok(Some(PdfComposto {
         dati: out,
         posizioni,

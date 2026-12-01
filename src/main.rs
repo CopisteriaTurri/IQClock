@@ -20,9 +20,11 @@ mod rotazione;
 mod snmp;
 mod stampante;
 mod stato;
+mod testi;
 mod vista;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 
@@ -31,46 +33,38 @@ use impagina::{Allineamento, Impaginazione};
 use lavorazione::{Cornice, DaAnnidare, Lavorazione, Scala};
 use nesting::Nesting;
 use pjl::{Formato, OpzioniJob, Sorgente};
+use testi::t;
 
-const USO: &str = "\
-Senza argomenti (o con dei file) apre l'interfaccia. Da riga di comando:
-  iqclock stampa FILE... [--host IP] [--copie N] [--rotolo 1|2|auto|foglio] [--grigi] [--prn OUT]
-                 [--allinea sinistra|centro|destra] [--larghezza-rotolo MM] [--margine MM]
-                 [--scala A3|50%|500x700|500x700!] [--cornice]
-                 [--nesting] [--distanza MM] [--senza-rotazione]
-      Con --allinea centro/destra, o con --nesting, la larghezza del rotolo si legge dalla
-      stampante (SNMP); --larghezza-rotolo la indica a mano.
-      --scala 500x700 tiene le proporzioni, 500x700! deforma.
-      --cornice aggiunge la linea di taglio (distanza e spessore dalla configurazione).
-      --nesting mette più file sullo stesso foglio (PDF e immagini): un job per foglio,
-      distanza tra i pezzi in mm e ruota i pezzi per stare nel rotolo (--senza-rotazione
-      li lascia come sono). Con --prn scrive solo il primo foglio.
-      --rotolo foglio stampa su foglio singolo dall'ingresso manuale: il file parte
-      della sua misura, senza allineamento né nesting.
-  iqclock stato [--host IP]
-  iqclock snmp OID [--host IP]      (diagnostica: elenca le voci sotto OID)";
-
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("stampa") => riga_di_comando_stampa(&args[1..]),
-        Some("stato") => riga_di_comando_stato(&args[1..]),
-        Some("snmp") => riga_di_comando_snmp(&args[1..]),
+    // La lingua vale anche per la riga di comando: va scelta prima di ogni testo.
+    let config = Config::carica();
+    testi::imposta_lingua(config.lingua.lingua());
+    let esito = match args.first().map(String::as_str) {
+        Some("stampa") => riga_di_comando_stampa(&args[1..], config),
+        Some("stato") => riga_di_comando_stato(&args[1..], config),
+        Some("snmp") => riga_di_comando_snmp(&args[1..], config),
         Some("-h" | "--help" | "aiuto") => {
-            println!("{USO}");
+            println!("{}", t().uso);
             Ok(())
         }
-        _ => avvia_gui(args.into_iter().map(PathBuf::from).collect()),
+        _ => avvia_gui(args.into_iter().map(PathBuf::from).collect(), config),
+    };
+    match esito {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}: {e:?}", t().errore_cli);
+            ExitCode::FAILURE
+        }
     }
 }
 
 /// Avvia la finestra con le dimensioni configurate e i file iniziali;
 /// propaga gli errori di avvio dell’interfaccia.
-fn avvia_gui(file: Vec<PathBuf>) -> Result<()> {
-    let config = Config::carica();
+fn avvia_gui(file: Vec<PathBuf>, config: Config) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Err(e) = desktop::installa(ICONA) {
-        eprintln!("icona per il desktop non installata: {e}");
+        eprintln!("{}", (t().icona_non_installata)(&e.to_string()));
     }
     let mut finestra = eframe::egui::ViewportBuilder::default()
         .with_title("IQClock")
@@ -175,7 +169,7 @@ fn prendi(args: &mut Vec<String>, nome: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     if i + 1 >= args.len() {
-        bail!("manca il valore di {nome}");
+        bail!("{}", (t().manca_valore)(nome));
     }
     let v = args.remove(i + 1);
     args.remove(i);
@@ -191,9 +185,8 @@ fn prendi_flag(args: &mut Vec<String>, nome: &str) -> bool {
 /// Legge opzioni e file della CLI, applica scala, cornice e allineamento,
 /// poi invia i job alla stampante o li salva con --prn.
 /// Restituisce un errore per argomenti non validi o preparazione/invio falliti.
-fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
+fn riga_di_comando_stampa(args: &[String], mut config: Config) -> Result<()> {
     let mut args = args.to_vec();
-    let mut config = Config::carica();
     if let Some(h) = prendi(&mut args, "--host")? {
         config.host = h;
     }
@@ -208,14 +201,13 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
         Some("2") => Sorgente::Rotolo2,
         Some("auto") => Sorgente::Auto,
         Some("foglio") => Sorgente::Foglio,
-        Some(a) => bail!("--rotolo vuole 1, 2, auto o foglio (non {a})"),
+        Some(a) => bail!("{}", (t().rotolo_vuole)(a)),
     };
     let scala_di_grigi = prendi_flag(&mut args, "--grigi");
     let prn = prendi(&mut args, "--prn")?.map(PathBuf::from);
     let allineamento = match prendi(&mut args, "--allinea")? {
         None => Allineamento::Sinistra,
-        Some(a) => Allineamento::da_testo(&a)
-            .with_context(|| format!("--allinea vuole sinistra, centro o destra (non {a})"))?,
+        Some(a) => Allineamento::da_testo(&a).with_context(|| (t().allinea_vuole)(&a))?,
     };
     let larghezza_rotolo: Option<f64> = prendi(&mut args, "--larghezza-rotolo")?
         .map(|m| m.parse())
@@ -228,8 +220,7 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
         .unwrap_or(config.margine_mm);
     let scala = match prendi(&mut args, "--scala")? {
         None => Scala::Originale,
-        Some(t) => Scala::da_testo(&t)
-            .with_context(|| format!("--scala vuole A0..A4, 50% o 500x700 (non {t})"))?,
+        Some(s) => Scala::da_testo(&s).with_context(|| (t().scala_vuole)(&s))?,
     };
     let cornice = prendi_flag(&mut args, "--cornice").then_some(Cornice {
         distanza_mm: config.cornice_distanza_mm,
@@ -247,7 +238,7 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
         .context("--distanza")?
         .unwrap_or(config.nesting_distanza_mm);
     if !(distanza_mm.is_finite() && distanza_mm >= 0.0) {
-        bail!("--distanza vuole un numero di mm maggiore o uguale a 0");
+        bail!("{}", t().distanza_vuole);
     }
     let ruota = !prendi_flag(&mut args, "--senza-rotazione");
     // Sul foglio singolo non c'è un rotolo da riempire: nesting e allineamento
@@ -255,18 +246,18 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
     let foglio = sorgente == Sorgente::Foglio;
     if foglio {
         if nesting {
-            eprintln!("attenzione: con --rotolo foglio il nesting non si applica");
+            eprintln!("{}", t().foglio_senza_nesting);
         }
         if allineamento != Allineamento::Sinistra {
-            eprintln!("attenzione: con --rotolo foglio l'allineamento non si applica");
+            eprintln!("{}", t().foglio_senza_allineamento);
         }
     }
     let nesting = nesting && !foglio;
     if args.is_empty() {
-        bail!("nessun file da stampare\n{USO}");
+        bail!("{}\n{}", t().nessun_file, t().uso);
     }
     if prn.is_some() && args.len() > 1 && !nesting {
-        bail!("--prn accetta un solo file (con --nesting scrive il primo foglio)");
+        bail!("{}", t().prn_un_file);
     }
     // Impaginare (o annidare) su una larghezza sbagliata fa ridurre o tagliare
     // la pagina: o la dice la stampante, o la si indica esplicitamente.
@@ -274,10 +265,10 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
         Some(mm) => Some(mm),
         None if !foglio && (nesting || allineamento != Allineamento::Sinistra) => Some(
             stato::leggi(&config.host)
-                .context("lettura del rotolo dalla stampante")?
+                .context(t().lettura_rotolo)?
                 .larghezza_rotolo_mm()
                 .map(|(_, mm)| mm)
-                .context("la stampante non dichiara la larghezza del rotolo: indicala con --larghezza-rotolo MM")?,
+                .context(t().rotolo_non_dichiarato)?,
         ),
         None => None,
     };
@@ -287,7 +278,7 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
         _ if foglio => None,
         (true, Allineamento::Sinistra) => None,
         (true, _) => {
-            eprintln!("attenzione: con --nesting l'allineamento non si applica");
+            eprintln!("{}", t().nesting_senza_allineamento);
             None
         }
         (false, Allineamento::Sinistra) => None,
@@ -342,7 +333,7 @@ fn riga_di_comando_stampa(args: &[String]) -> Result<()> {
                     f.display(),
                     config.host,
                     config.porta,
-                    info.dettagli
+                    info.dettagli()
                 );
             }
         }
@@ -359,8 +350,8 @@ fn valida_scala(
     if !lavorazione.nulla() {
         if !lavorazione::lavorabile(info.formato) {
             eprintln!(
-                "attenzione: {} è PostScript/HP-GL/2, scala e cornice non si applicano",
-                percorso.display()
+                "{}",
+                (t().ps_senza_lavorazione)(&percorso.display().to_string())
             );
         } else if info
             .pagine_mm
@@ -371,9 +362,11 @@ fn valida_scala(
             .any(|(l, a)| lavorazione::fuori_limiti(&lavorazione.scala, l, a))
         {
             bail!(
-                "{}: la scala {} supera i limiti (da 1% a 1000% della misura originale)",
-                percorso.display(),
-                lavorazione.scala.etichetta()
+                "{}",
+                (t().scala_fuori_limiti)(
+                    &percorso.display().to_string(),
+                    &lavorazione.scala.etichetta()
+                )
             );
         }
     }
@@ -413,9 +406,9 @@ fn stampa_annidata(
         })
         .collect::<Result<Vec<_>>>()?;
     let annidamento = lavorazione::componi_nesting(&documenti, rotolo_mm, margine_mm, &nesting)
-        .context("composizione dei fogli")?;
+        .context(t().composizione_fogli)?;
     let base = OpzioniJob {
-        nome: format!("Nesting ({} file)", annidamento.documenti),
+        nome: pjl::nome_job_nesting(annidamento.documenti),
         copie: 1,
         sorgente,
         scala_di_grigi,
@@ -428,14 +421,14 @@ fn stampa_annidata(
             for id in &annidamento.esclusi {
                 let d = &documenti[*id as usize];
                 eprintln!(
-                    "attenzione: {} è escluso dal nesting e non verrà scritto con --prn",
-                    d.percorso.display()
+                    "{}",
+                    (t().escluso_da_prn)(&d.percorso.display().to_string())
                 );
             }
             let primo = annidamento
                 .fogli
                 .first()
-                .context("nessun foglio da scrivere: nessun documento è entrato nel nesting")?;
+                .context(t().nessun_foglio_da_scrivere)?;
             let mut dest = std::fs::File::create(out)?;
             stampante::scrivi_job(
                 &mut dest,
@@ -445,9 +438,8 @@ fn stampa_annidata(
                 |_| {},
             )?;
             println!(
-                "primo foglio ({} documenti) → {}",
-                primo.documenti.len(),
-                out.display()
+                "{}",
+                (t().primo_foglio)(primo.documenti.len(), &out.display().to_string())
             );
         }
         None => {
@@ -462,11 +454,12 @@ fn stampa_annidata(
                 )?;
             }
             println!(
-                "{} fogli, {} pezzi → {}:{}",
-                annidamento.fogli.len(),
-                annidamento.pezzi,
-                config.host,
-                config.porta
+                "{}",
+                (t().fogli_inviati)(
+                    annidamento.fogli.len(),
+                    annidamento.pezzi,
+                    &format!("{}:{}", config.host, config.porta)
+                )
             );
             // I documenti che il nesting non ha preso partono uno alla volta.
             for id in &annidamento.esclusi {
@@ -499,7 +492,7 @@ fn stampa_annidata(
                     d.percorso.display(),
                     config.host,
                     config.porta,
-                    info.dettagli
+                    info.dettagli()
                 );
             }
         }
@@ -507,37 +500,38 @@ fn stampa_annidata(
     Ok(())
 }
 
-fn riga_di_comando_stato(args: &[String]) -> Result<()> {
+fn riga_di_comando_stato(args: &[String], mut config: Config) -> Result<()> {
     let mut args = args.to_vec();
-    let mut config = Config::carica();
     if let Some(h) = prendi(&mut args, "--host")? {
         config.host = h;
     }
     let s = stato::leggi(&config.host)?;
-    println!("Modello:  {}", s.modello.as_deref().unwrap_or("?"));
-    println!("Stato:    {}", s.descrizione());
+    let testi = t();
+    println!(
+        "{}",
+        (testi.cli_modello)(s.modello.as_deref().unwrap_or("?"))
+    );
+    println!("{}", (testi.cli_stato)(&s.descrizione()));
     for c in &s.cartucce {
         let p = c
             .percentuale
             .map(|p| format!("{p:>3}%"))
             .unwrap_or_else(|| "  ?".into());
-        println!("Inchiostro {p}  {} {}", c.colore.unwrap_or(""), c.nome);
+        let colore = c.colore.map(|c| c.nome()).unwrap_or("");
+        println!("{}", (testi.cli_inchiostro)(&p, colore, &c.nome));
     }
     for i in &s.ingressi {
-        println!("Carta:    {} — {}", i.nome, i.descrizione_lunga());
+        println!("{}", (testi.cli_carta)(&i.nome, &i.descrizione_lunga()));
     }
     match s.larghezza_rotolo_mm() {
-        Some((nome, mm)) => println!("Rotolo:   {mm:.0} mm (rilevato da {nome})"),
-        None => println!(
-            "Rotolo:   non rilevato (l'ingresso del rotolo non dichiara la larghezza, o SNMP non raggiungibile)"
-        ),
+        Some((nome, mm)) => println!("{}", (testi.cli_rotolo)(mm, nome)),
+        None => println!("{}", testi.cli_rotolo_non_rilevato),
     }
     Ok(())
 }
 
-fn riga_di_comando_snmp(args: &[String]) -> Result<()> {
+fn riga_di_comando_snmp(args: &[String], mut config: Config) -> Result<()> {
     let mut args = args.to_vec();
-    let mut config = Config::carica();
     if let Some(h) = prendi(&mut args, "--host")? {
         config.host = h;
     }
@@ -582,7 +576,7 @@ mod test {
             pagine: 3,
             mm: Some(prima),
             risoluzione: None,
-            dettagli: String::new(),
+            dettagli: file::DettagliFile::Vuoto,
             formati_pagine: Vec::new(),
             pagine_mm: vec![Some(prima), None, Some((10.0, 10.0))],
         };

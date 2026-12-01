@@ -225,6 +225,25 @@ decidere se ridurre la scala o accettare un disegno più morbido.
 La soglia è modificabile in **Avanzate** (50–600 dpi) e si salva come `soglia_dpi`
 nel file di configurazione; con la finestra impostazioni (#18) si sposterà lì.
 
+## Lingua
+
+IQClock segue la lingua del sistema e usa l'inglese se il locale non è
+riconosciuto. In **Avanzate → Lingua** puoi scegliere Italiano, English o
+Lingua di sistema. La scelta vale subito nell'interfaccia e viene usata anche
+dalla riga di comando al prossimo avvio. I pulsanti e le altre voci dei dialoghi
+nativi dei file seguono la lingua del desktop.
+
+### Aggiungere una lingua
+
+1. Copia [il catalogo inglese](src/testi/en.rs) in `src/testi/` con il codice
+   della lingua. Traduci le etichette e i messaggi, adattando le funzioni che
+   formattano parametri e plurali.
+2. In [`src/testi.rs`](src/testi.rs) registra il modulo e aggiungi la lingua a
+   `Lingua` e a `TUTTE`. Aggiorna `testi`, `nome`, `codice` e `da_locale`.
+3. Esegui `cargo fmt --check` e `cargo test`. Ogni catalogo deve inizializzare
+   tutti i campi di `Testi`, altrimenti la compilazione fallisce. Verifica
+   nell'interfaccia che i font coprano i caratteri del nuovo catalogo.
+
 ## Cosa viene mandato alla stampante
 
 ```
