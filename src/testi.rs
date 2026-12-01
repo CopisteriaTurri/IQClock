@@ -463,6 +463,14 @@ mod test {
             (EN.non_annidabili)(2),
             "2 documents can't be nested: they print on their own"
         );
+        assert_eq!(
+            (IT.pdf_cifrato_cambierebbero)(1),
+            "PDF cifrato: non si può ridimensionare (1 pagina cambierebbe misura); scegli originale"
+        );
+        assert_eq!(
+            (IT.pdf_cifrato_cambierebbero)(2),
+            "PDF cifrato: non si può ridimensionare (2 pagine cambierebbero misura); scegli originale"
+        );
     }
 
     /// Ogni testo con parametri produce qualcosa in tutte e due le lingue e usa

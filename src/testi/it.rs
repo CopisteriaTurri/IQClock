@@ -337,9 +337,14 @@ Senza argomenti (o con dei file) apre l'interfaccia. Da riga di comando:
     scrittura_pdf_ridimensionato: "scrittura del PDF ridimensionato",
     pdf_cifrato_pagine_illeggibili: "PDF cifrato: non si può ridimensionare (pagine non leggibili); scegli originale",
     pdf_cifrato_cambierebbero: |n| {
-        format!(
-            "PDF cifrato: non si può ridimensionare ({n} pagine cambierebbero misura); scegli originale"
-        )
+        if n == 1 {
+            "PDF cifrato: non si può ridimensionare (1 pagina cambierebbe misura); scegli originale"
+                .to_string()
+        } else {
+            format!(
+                "PDF cifrato: non si può ridimensionare ({n} pagine cambierebbero misura); scegli originale"
+            )
+        }
     },
     scrittura_foglio_annidato: "scrittura del foglio annidato",
     dimensioni_immagine: "dimensioni dell'immagine",
